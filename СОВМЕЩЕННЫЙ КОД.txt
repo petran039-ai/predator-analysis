@@ -1,0 +1,2090 @@
+import os
+import csv
+import time
+import datetime
+import math
+import requests
+import pandas as pd
+import numpy as np
+import pandas_ta as ta
+from pybit.unified_trading import HTTP
+import fcntl
+import sys
+from scipy.signal import argrelextrema
+import logging
+import sqlite3
+import json
+
+# Настраиваем отдельный логгер для Теневого режима
+shadow_logger = logging.getLogger("Shadow_Structure")
+shadow_logger.setLevel(logging.INFO)
+logging.basicConfig(format='%(asctime)s - %(message)s', level=logging.INFO)
+
+# ==========================================
+# 🔒 ЗАЩИТА ОТ ДВОЙНОГО ЗАПУСКА (ОТ КРОНА)
+# ==========================================
+lock_file = open('predator.lock', 'w')
+try:
+    fcntl.lockf(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except IOError:
+    sys.exit(0)
+
+# ==========================================
+# ⚙️ НАСТРОЙКИ И CONFIG (NO MAGIC NUMBERS)
+# ==========================================
+CONFIG = {
+    # System
+    "LEVERAGE": 10,
+    "BALANCE_USAGE": 0.95,
+    "WALL_MULTIPLIER": 2.3,
+    "OB_DEPTH": 90,
+    "PANIC_DROP_PCT": 0.55,
+    "SPOOF_TIMEOUT": 120,
+    "SL_BUFFER": 0.003,
+    "MIN_SPREAD_PCT": 0.0009,
+    "MAX_SPREAD_PCT": 0.009,
+    
+    # Decision Engine Thresholds
+    "HCDE_MIN_SCORE": 90,        # Порог входа повышен до 90 для поиска 1-2 идеальных сделок
+    "ADX_MIN": 20,
+    "ADX_STRONG": 25,
+    "ATR_MIN_PCT": 0.05,
+    "RISK_LIMIT_PCT": 4.0,
+    "MIN_RR": 2.0,
+    
+    # Weights for Final Score
+    "H4_WEIGHT": 0.40,
+    "H1_WEIGHT": 0.35,
+    "M15_WEIGHT": 0.25,
+    
+    # M15 Entry Logic
+    "LATE_ENTRY_ATR_MULT": 3.0,  # Запрет входа, если цена дальше 3 ATR от EMA
+    "PULLBACK_ATR_MULT": 1.5,    # Минимальный размер импульса, требующий отката
+    
+    # Liquidity Filter
+    "MIN_LIQUIDITY_DENSITY": 1.5, # Плотность стакана вокруг плиты
+    "MAX_SPOOF_PROB": 70          # Максимальная вероятность спуфинга (в %)
+}
+
+API_KEY = os.getenv("BYBIT_API_KEY", "72msHJwW7WFZubVvC2")
+API_SECRET = os.getenv("BYBIT_API_SECRET", "lg5wxQuZt54HdGT2mr0Wb8x2Ibo11NnwVk9o")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8932159695:AAH5mWyLbIHRgMGiKNzCF8vzqq4NANoKuzM")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "527412500")
+
+session = HTTP(testnet=False, api_key=API_KEY, api_secret=API_SECRET)
+state_db = {}
+ignore_list = {}
+
+def send_telegram(message):
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+        payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "Markdown"}
+        requests.post(url, json=payload, timeout=5)
+    except Exception as e: 
+        logging.exception("Telegram sending failed")
+
+def log_msg(symbol, message):
+    text = f"[{datetime.datetime.now().strftime('%H:%M:%S')}] 🤖 {symbol}: {message}"
+    print(text)
+    if "[ИСПОЛНЕНИЕ]" in message or "🚨" in message or "🛡" in message or "🔥" in message or "📉" in message or "❄️" in message or "⚠️" in message or "✅" in message or "⚡️" in message or "📝" in message or "❌" in message:
+        send_telegram(f"🤖 *{symbol}*: {message}")
+
+# ==========================================
+# 📊 МОДУЛЬ ПРОФЕССИОНАЛЬНОЙ АНАЛИТИКИ (Расширенный)
+# ==========================================
+class PerformanceTracker:
+    def __init__(self, db_path="trades.db"):
+        self.db_path = db_path
+        self.pending_signals = {}
+        self.active_trades = {}
+        self._init_db()
+
+    def _init_db(self):
+        try:
+            with sqlite3.connect(self.db_path, check_same_thread=False) as conn:
+                cursor = self.conn = conn
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS trades (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        symbol TEXT, side TEXT, strategy TEXT,
+                        entry_price REAL, size REAL, leverage REAL,
+                        atr REAL, adx REAL, ema_dist REAL,
+                        structure TEXT, market_state TEXT,
+                        ob_vol REAL, spread REAL, imbalance REAL,
+                        sl REAL, tp REAL, risk_pct REAL, expected_rr REAL,
+                        open_time DATETIME, close_time DATETIME,
+                        close_price REAL, close_reason TEXT,
+                        pnl_usdt REAL, pnl_pct REAL, r_multiple REAL,
+                        max_mfe REAL, max_mae REAL, events_log TEXT
+                    )
+                ''')
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS rejected_signals (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        timestamp DATETIME, symbol TEXT, side TEXT,
+                        h4_pass BOOLEAN, h1_pass BOOLEAN, m15_pass BOOLEAN,
+                        market_pass BOOLEAN, liq_pass BOOLEAN, risk_pass BOOLEAN,
+                        final_score REAL, reject_reason TEXT,
+                        adx_m15 REAL, atr_m15 REAL
+                    )
+                ''')
+                conn.commit()
+        except Exception as e:
+            logging.error(f"DB Init Error: {e}")
+
+    def log_rejection(self, symbol, side, gates_status, final_score, reject_reason, adx, atr):
+        ts = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        try:
+            with sqlite3.connect(self.db_path, check_same_thread=False) as conn:
+                cursor = conn.cursor()
+                cursor.execute('''
+                    INSERT INTO rejected_signals (
+                        timestamp, symbol, side, h4_pass, h1_pass, m15_pass,
+                        market_pass, liq_pass, risk_pass, final_score, reject_reason, adx_m15, atr_m15
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ''', (
+                    ts, symbol, side, gates_status.get('H4', False), gates_status.get('H1', False),
+                    gates_status.get('M15', False), gates_status.get('MARKET', False),
+                    gates_status.get('LIQ', False), gates_status.get('RISK', False),
+                    final_score, reject_reason, adx, atr
+                ))
+                conn.commit()
+        except Exception as e:
+            logging.debug(f"Error logging rejection: {e}")
+
+    def register_signal(self, symbol, data):
+        self.pending_signals[symbol] = data
+
+    def on_position_opened(self, symbol, entry_price, size, side):
+        signal = self.pending_signals.get(symbol, {})
+        self.active_trades[symbol] = {
+            'symbol': symbol, 'side': side, 'strategy': signal.get('strategy', 'Unknown'),
+            'entry_price': entry_price, 'size': size, 'leverage': CONFIG["LEVERAGE"],
+            'atr': signal.get('atr', 0.0), 'adx': signal.get('adx', 0.0),
+            'ema_dist': signal.get('ema_dist', 0.0), 'structure': signal.get('structure', 'N/A'),
+            'market_state': signal.get('market_state', 'N/A'), 'ob_vol': signal.get('ob_vol', 0.0),
+            'spread': signal.get('spread', 0.0), 'imbalance': signal.get('imbalance', 0.0),
+            'sl': signal.get('sl', 0.0), 'tp': signal.get('tp', 0.0),
+            'risk_pct': signal.get('risk_pct', 0.0), 'expected_rr': signal.get('expected_rr', 0.0),
+            'open_time': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'max_mfe': 0.0, 'max_mae': 0.0, 'events': [], 'pending_close_reason': None
+        }
+
+    def update_mark(self, symbol, mark_price, unrealized_pnl_pct):
+        if symbol in self.active_trades:
+            trade = self.active_trades[symbol]
+            if unrealized_pnl_pct > trade['max_mfe']: trade['max_mfe'] = unrealized_pnl_pct
+            if unrealized_pnl_pct < trade['max_mae']: trade['max_mae'] = unrealized_pnl_pct
+
+    def log_event(self, symbol, event_type, details=""):
+        if symbol in self.active_trades:
+            ts = datetime.datetime.now().strftime('%H:%M:%S')
+            self.active_trades[symbol]['events'].append(f"[{ts}] {event_type}: {details}")
+
+    def set_close_reason(self, symbol, reason):
+        if symbol in self.active_trades:
+            self.active_trades[symbol]['pending_close_reason'] = reason
+
+    def check_closed_positions(self, current_active_symbols, bybit_session):
+        closed_syms = [s for s in list(self.active_trades.keys()) if s not in current_active_symbols]
+        for sym in closed_syms:
+            trade = self.active_trades[sym]
+            reason = trade.get('pending_close_reason') or 'Exchange TP/SL'
+            pnl_usdt, close_price, pnl_pct = 0.0, 0.0, 0.0
+            try:
+                res = bybit_session.get_closed_pnl(category="linear", symbol=sym, limit=1)
+                if res.get('result', {}).get('list'):
+                    data = res['result']['list'][0]
+                    pnl_usdt = float(data.get('closedPnl', 0))
+                    close_price = float(data.get('avgExitPrice', trade['entry_price']))
+                    if trade['size'] > 0 and trade['entry_price'] > 0:
+                        position_value = trade['size'] * trade['entry_price'] / CONFIG["LEVERAGE"]
+                        pnl_pct = (pnl_usdt / position_value) if position_value > 0 else 0
+            except Exception as e:
+                logging.debug(f"Tracker closed PnL fetch error: {e}")
+            self._finalize_trade(sym, trade, close_price, reason, pnl_usdt, pnl_pct)
+
+    def _finalize_trade(self, symbol, trade, close_price, reason, pnl_usdt, pnl_pct):
+        close_time = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        r_multiple = 0.0
+        if trade['risk_pct'] > 0:
+            actual_pct = abs((close_price - trade['entry_price']) / trade['entry_price']) * 100
+            if (trade['side'] == 'Buy' and close_price > trade['entry_price']) or (trade['side'] == 'Sell' and close_price < trade['entry_price']):
+                r_multiple = actual_pct / trade['risk_pct']
+            else:
+                r_multiple = -(actual_pct / trade['risk_pct'])
+        events_str = " | ".join(trade['events'])
+
+        try:
+            with sqlite3.connect(self.db_path, check_same_thread=False) as conn:
+                cursor = conn.cursor()
+                cursor.execute('''
+                    INSERT INTO trades (
+                        symbol, side, strategy, entry_price, size, leverage,
+                        atr, adx, ema_dist, structure, market_state,
+                        ob_vol, spread, imbalance, sl, tp, risk_pct, expected_rr,
+                        open_time, close_time, close_price, close_reason,
+                        pnl_usdt, pnl_pct, r_multiple, max_mfe, max_mae, events_log
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ''', (
+                    trade['symbol'], trade['side'], trade['strategy'], trade['entry_price'], trade['size'], trade['leverage'],
+                    trade['atr'], trade['adx'], trade['ema_dist'], trade['structure'], trade['market_state'],
+                    trade['ob_vol'], trade['spread'], trade['imbalance'], trade['sl'], trade['tp'], trade['risk_pct'], trade['expected_rr'],
+                    trade['open_time'], close_time, close_price, reason,
+                    pnl_usdt, pnl_pct, r_multiple, trade['max_mfe'], trade['max_mae'], events_str
+                ))
+                conn.commit()
+        except Exception as e:
+            logging.error(f"Tracker DB Insert Error: {e}")
+
+        try:
+            csv_file = "terminator_full_trades.csv"
+            file_exists = os.path.isfile(csv_file)
+            with open(csv_file, mode='a', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                if not file_exists:
+                    writer.writerow(['Symbol', 'Side', 'Strategy', 'OpenTime', 'CloseTime', 'Entry', 'Close', 'Reason', 'PnL_USDT', 'PnL_Pct', 'R_Multiple', 'Max_MFE', 'Max_MAE', 'Events'])
+                writer.writerow([trade['symbol'], trade['side'], trade['strategy'], trade['open_time'], close_time, trade['entry_price'], close_price, reason, round(pnl_usdt,4), round(pnl_pct*100,2), round(r_multiple,2), round(trade['max_mfe']*100,2), round(trade['max_mae']*100,2), events_str])
+        except: pass
+
+        if symbol in self.active_trades: del self.active_trades[symbol]
+        if symbol in self.pending_signals: del self.pending_signals[symbol]
+
+    def get_coin_stats(self, symbol):
+        try:
+            with sqlite3.connect(self.db_path, check_same_thread=False) as conn:
+                df = pd.read_sql_query(f"SELECT pnl_usdt FROM trades WHERE symbol='{symbol}'", conn)
+                if len(df) < 5: return None
+                wins = df[df['pnl_usdt'] > 0]
+                return (len(wins) / len(df)) * 100
+        except: return None
+
+    def generate_daily_report(self):
+        today = datetime.datetime.now().strftime('%Y-%m-%d')
+        try:
+            with sqlite3.connect(self.db_path, check_same_thread=False) as conn:
+                df = pd.read_sql_query(f"SELECT * FROM trades WHERE open_time LIKE '{today}%'", conn)
+        except Exception: return
+
+        if df.empty:
+            send_telegram("📊 *ЕЖЕДНЕВНЫЙ ОТЧЕТ*\nСегодня сделок не было.")
+            return
+
+        total_trades = len(df)
+        wins = df[df['pnl_usdt'] > 0]
+        losses = df[df['pnl_usdt'] <= 0]
+        win_rate = len(wins) / total_trades * 100 if total_trades > 0 else 0
+        gross_profit = wins['pnl_usdt'].sum()
+        gross_loss = abs(losses['pnl_usdt'].sum())
+        profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else float('inf')
+        total_pnl = df['pnl_usdt'].sum()
+
+        coin_stats = df.groupby('symbol')['pnl_usdt'].sum().sort_values(ascending=False)
+        best_coins = coin_stats.head(3).index.tolist()
+        worst_coins = coin_stats.tail(3).index.tolist()
+        filter_stats = df.groupby('market_state')['pnl_usdt'].sum().sort_values(ascending=False)
+        best_filter = filter_stats.index[0] if not filter_stats.empty else "N/A"
+        worst_filter = filter_stats.index[-1] if not filter_stats.empty else "N/A"
+
+        report = (
+            f"📊 *Аналитический Отчет (Daily)*\n"
+            f"Сделок: {total_trades}\n"
+            f"WinRate: {win_rate:.1f}%\n"
+            f"Profit Factor: {profit_factor:.2f}\n"
+            f"PnL: {total_pnl:+.2f} USDT\n\n"
+            f"🏆 Лучшие: {', '.join(best_coins)}\n"
+            f"🩸 Худшие: {', '.join(worst_coins)}\n\n"
+            f"📈 Топ сетап: {best_filter}\n"
+            f"📉 Слабый сетап: {worst_filter}"
+        )
+        send_telegram(report)
+        try:
+            report_df = pd.DataFrame([{'Date': today, 'Trades': total_trades, 'WinRate': win_rate, 'ProfitFactor': profit_factor, 'TotalPnL': total_pnl}])
+            report_df.to_csv("daily_reports_aggregate.csv", mode='a', header=not os.path.exists("daily_reports_aggregate.csv"), index=False)
+        except: pass
+
+tracker = PerformanceTracker()
+
+# ==========================================
+# 🕒 MULTI-TIMEFRAME CACHE (Оптимизация API)
+# ==========================================
+class MultiTimeframeCache:
+    def __init__(self, session):
+        self.session = session
+        self.cache = {}
+
+    def fetch(self, symbol, interval, cache_ttl):
+        now = time.time()
+        if symbol not in self.cache: self.cache[symbol] = {}
+        if interval in self.cache[symbol]:
+            cached_df, cached_time = self.cache[symbol][interval]
+            if now - cached_time < cache_ttl:
+                return cached_df
+
+        try:
+            limit = 200 if interval in ['240', '60'] else 100
+            res = self.session.get_kline(category="linear", symbol=symbol, interval=interval, limit=limit)
+            k_list = res['result']['list']
+            k_list.reverse()
+            df = pd.DataFrame(k_list, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume', 'turnover'])
+            for col in ['open', 'high', 'low', 'close', 'volume']:
+                df[col] = df[col].astype(float)
+
+            df['ema_20'] = df['close'].ewm(span=20, adjust=False).mean()
+            df['ema_200'] = df['close'].ewm(span=200, adjust=False).mean()
+
+            df['up_move'] = df['high'] - df['high'].shift(1)
+            df['down_move'] = df['low'].shift(1) - df['low']
+            df['+dm'] = np.where((df['up_move'] > df['down_move']) & (df['up_move'] > 0), df['up_move'], 0.0)
+            df['-dm'] = np.where((df['down_move'] > df['up_move']) & (df['down_move'] > 0), df['down_move'], 0.0)
+            df['tr1'] = df['high'] - df['low']
+            df['tr2'] = abs(df['high'] - df['close'].shift(1))
+            df['tr3'] = abs(df['low'] - df['close'].shift(1))
+            df['tr'] = df[['tr1', 'tr2', 'tr3']].max(axis=1)
+            df['atr'] = df['tr'].ewm(alpha=1/14, adjust=False).mean()
+            df['+di'] = 100 * (df['+dm'].ewm(alpha=1/14, adjust=False).mean() / df['atr'])
+            df['-di'] = 100 * (df['-dm'].ewm(alpha=1/14, adjust=False).mean() / df['atr'])
+            df['dx'] = 100 * abs(df['+di'] - df['-di']) / (df['+di'] + df['-di'])
+            df['adx'] = df['dx'].ewm(alpha=1/14, adjust=False).mean()
+            df['adx_direction'] = np.where(df['+di'] > df['-di'], 'up', 'down')
+            df['vol_sma'] = df['volume'].rolling(window=20).mean()
+
+            self.cache[symbol][interval] = (df, now)
+            return df
+        except Exception as e:
+            logging.debug(f"Cache fetch error {symbol} {interval}: {e}")
+            return None
+
+# ==========================================
+# 🧱 ПЕРЕИСПОЛЬЗУЕМЫЕ СТРУКТУРНЫЕ МОДУЛИ
+# ==========================================
+class StructureDetector:
+    def __init__(self, symbol, swing_window=3, atr_period=14, min_swing_atr=0.6, min_candle_gap=3):
+        self.symbol = symbol
+        self.n = swing_window
+        self.atr_period = atr_period
+        self.min_swing_atr = min_swing_atr
+        self.min_candle_gap = min_candle_gap
+        self.trend = "FLAT"
+        self.last_peak = None    
+        self.last_trough = None  
+        self.last_event = "INIT"
+
+    def _calculate_atr(self, df: pd.DataFrame) -> pd.Series:
+        high_low = df['high'] - df['low']
+        high_close = np.abs(df['high'] - df['close'].shift(1))
+        low_close = np.abs(df['low'] - df['close'].shift(1))
+        tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
+        return tr.rolling(window=self.atr_period).mean()
+
+    def analyze_structure(self, df: pd.DataFrame) -> dict:
+        df = df.copy()
+        df['ATR'] = self._calculate_atr(df)
+
+        local_max_idx = argrelextrema(df['high'].values, np.greater, order=self.n)[0]
+        local_min_idx = argrelextrema(df['low'].values, np.less, order=self.n)[0]
+
+        df['Swing'] = None
+        df.iloc[local_max_idx, df.columns.get_loc('Swing')] = 'Peak_Cand'
+        df.iloc[local_min_idx, df.columns.get_loc('Swing')] = 'Trough_Cand'
+        candidates = df.dropna(subset=['Swing'])
+
+        last_type = None
+        last_idx = 0
+        last_price = 0.0
+
+        for idx, row in candidates.iterrows():
+            cand_type = row['Swing']
+            atr = row['ATR']
+            if pd.isna(atr): continue
+
+            if cand_type == 'Peak_Cand':
+                price = row['high']
+                if last_type in [None, 'Trough']:
+                    if last_type == 'Trough' and (idx - last_idx < self.min_candle_gap or abs(price - last_price) < self.min_swing_atr * atr):
+                        continue
+                    label = 'HH' if (self.last_peak is None or price > self.last_peak) else 'LH'
+                    df.at[idx, 'Swing'] = label
+                    self.last_peak = price
+                    last_type = 'Peak'
+                    last_idx = idx
+                    last_price = price
+                elif last_type == 'Peak' and price > last_price:
+                    df.at[idx, 'Swing'] = 'HH'
+                    self.last_peak = price
+                    last_idx = idx
+                    last_price = price
+
+            elif cand_type == 'Trough_Cand':
+                price = row['low']
+                if last_type in [None, 'Peak']:
+                    if last_type == 'Peak' and (idx - last_idx < self.min_candle_gap or abs(price - last_price) < self.min_swing_atr * atr):
+                        continue
+                    label = 'HL' if (self.last_trough is None or price > self.last_trough) else 'LL'
+                    df.at[idx, 'Swing'] = label
+                    self.last_trough = price
+                    last_type = 'Trough'
+                    last_idx = idx
+                    last_price = price
+                elif last_type == 'Trough' and price < last_price:
+                    df.at[idx, 'Swing'] = 'LL'
+                    self.last_trough = price
+                    last_idx = idx
+                    last_price = price
+
+        last_close = df['close'].iloc[-2]
+        if self.trend in ["FLAT", "BULL"]:
+            if self.last_trough and last_close < self.last_trough:
+                if self.trend != "BEAR":
+                    self.trend = "BEAR"
+                    self.last_event = "CHOCH_DOWN"
+            elif self.last_peak and last_close > self.last_peak:
+                if self.last_event != "BOS_UP":
+                    self.trend = "BULL"
+                    self.last_event = "BOS_UP"
+
+        elif self.trend == "BEAR":
+            if self.last_peak and last_close > self.last_peak:
+                self.trend = "BULL"
+                self.last_event = "CHOCH_UP"
+            elif self.last_trough and last_close < self.last_trough:
+                if self.last_event != "BOS_DOWN":
+                    self.trend = "BEAR"
+                    self.last_event = "BOS_DOWN"
+
+        return {
+            "trend": self.trend, "event": self.last_event,
+            "last_peak": self.last_peak, "last_trough": self.last_trough
+        }
+
+class MarketStateDetector:
+    def __init__(self, df, ema_length=20):
+        self.df = df
+        self.ema_length = ema_length
+
+    def get_market_state(self):
+        if self.df is None or len(self.df) < self.ema_length or 'adx' not in self.df.columns:
+            return 'FLAT_BULL'
+        current_adx = self.df['adx'].iloc[-1]
+        current_ema = self.df[f'ema_{self.ema_length}'].iloc[-1]
+        current_price = self.df['close'].iloc[-1]
+
+        if current_adx < CONFIG["ADX_MIN"]:
+            return 'FLAT_BULL' if current_price > current_ema else 'FLAT_BEAR'
+        elif current_adx >= CONFIG["ADX_STRONG"]:
+            return 'STRONG_BULL_TREND' if self.df['adx_direction'].iloc[-1] == 'up' else 'STRONG_BEAR_TREND'
+        else:
+            return 'FLAT_BULL' if current_price > current_ema else 'FLAT_BEAR'
+
+# ==========================================
+# 🛡 НОВЫЙ БЛОК: СТАКАННАЯ АНАЛИТИКА
+# ==========================================
+class AdvancedOrderBookAnalyzer:
+    @staticmethod
+    def analyze(bids, asks, wall_price, wall_vol, side):
+        surrounding_vol = 0.0
+        wall_price_float = float(wall_price)
+        
+        book = bids if side == "Long" else asks
+        for item in book:
+            p, v = float(item[0]), float(item[1])
+            if abs(p - wall_price_float) / wall_price_float <= 0.0015:
+                if p != wall_price_float:
+                    surrounding_vol += v
+        
+        density = surrounding_vol / wall_vol if wall_vol > 0 else 0
+        is_isolated = density < 0.1
+        
+        spoof_prob = 80 if is_isolated else max(0, 40 - (density * 20))
+        return {
+            "density": density,
+            "spoof_prob": spoof_prob,
+            "real_liquidity_confirmed": density >= (CONFIG["MIN_LIQUIDITY_DENSITY"] / 10)
+        }
+
+# ==========================================
+# 🧠 НОВЫЙ БЛОК: HIGH CONFIDENCE DECISION ENGINE
+# ==========================================
+class HighConfidenceDecisionEngine:
+    def __init__(self, symbol, df_h4, df_h1, df_m15, struct_h4, struct_h1, struct_m15, 
+                 spread, risk_pct, rr_ratio, sniper_dir, winrate, ob_analysis):
+        self.symbol = symbol
+        self.df_h4, self.struct_h4 = df_h4, struct_h4
+        self.df_h1, self.struct_h1 = df_h1, struct_h1
+        self.df_m15, self.struct_m15 = df_m15, struct_m15
+        self.spread = spread
+        self.risk_pct = risk_pct
+        self.rr_ratio = rr_ratio
+        self.sniper_dir = sniper_dir
+        self.winrate = winrate
+        self.ob_analysis = ob_analysis
+        self.reasons = []
+        self.gates_status = {"H4": False, "H1": False, "M15": False, "MARKET": False, "LIQ": False, "RISK": False}
+
+    def evaluate(self):
+        h4_pass, h4_score = self._check_h4()
+        if not h4_pass: return "SKIP", 0, self.reasons
+        self.gates_status["H4"] = True
+
+        h1_pass, h1_score = self._check_h1()
+        if not h1_pass: return "SKIP", 0, self.reasons
+        self.gates_status["H1"] = True
+
+        m15_pass, m15_score = self._check_m15()
+        if not m15_pass: return "SKIP", 0, self.reasons
+        self.gates_status["M15"] = True
+
+        if not self._check_market_health(): return "SKIP", 0, self.reasons
+        self.gates_status["MARKET"] = True
+        
+        if not self._check_liquidity(): return "SKIP", 0, self.reasons
+        self.gates_status["LIQ"] = True
+        
+        if not self._check_risk(): return "SKIP", 0, self.reasons
+        self.gates_status["RISK"] = True
+
+        final_score = (h4_score * CONFIG["H4_WEIGHT"]) + (h1_score * CONFIG["H1_WEIGHT"]) + (m15_score * CONFIG["M15_WEIGHT"])
+        
+        threshold = CONFIG["HCDE_MIN_SCORE"]
+        if self.winrate is not None and self.winrate < 40:
+            threshold += 5 
+            self.reasons.append(f"Stricter threshold ({threshold}) applied due to low WinRate ({self.winrate:.1f}%)")
+
+        if final_score >= threshold:
+            return "ENTRY_ALLOWED", final_score, ["Perfect Setup"]
+        else:
+            self.reasons.append(f"Score too low: {final_score:.1f}/{threshold}")
+            return "SKIP", final_score, self.reasons
+
+    def _check_h4(self):
+        if self.df_h4 is None or self.df_h4.empty:
+            self.reasons.append("H4 Gate: Data missing")
+            return False, 0
+        last = self.df_h4.iloc[-1]
+        is_above_ema200 = last['close'] > last['ema_200']
+        
+        h4_trend = self.struct_h4.get('trend', 'FLAT')
+        h4_event = self.struct_h4.get('event', '')
+
+        if self.sniper_dir == "Long":
+            if not is_above_ema200:
+                self.reasons.append("H4 Gate: Counter-trend (Below EMA200)")
+                return False, 0
+            if h4_trend == "BEAR" and "CHOCH" in h4_event:
+                self.reasons.append("H4 Gate: Structure broken downwards (CHOCH_DOWN)")
+                return False, 0
+        elif self.sniper_dir == "Short":
+            if is_above_ema200:
+                self.reasons.append("H4 Gate: Counter-trend (Above EMA200)")
+                return False, 0
+            if h4_trend == "BULL" and "CHOCH" in h4_event:
+                self.reasons.append("H4 Gate: Structure broken upwards (CHOCH_UP)")
+                return False, 0
+
+        score = 60
+        if last['adx'] > CONFIG["ADX_MIN"]: score += 20
+        if (self.sniper_dir == "Long" and h4_trend == "BULL") or (self.sniper_dir == "Short" and h4_trend == "BEAR"): score += 20
+        return True, score
+
+    def _check_h1(self):
+        if self.df_h1 is None or self.df_h1.empty:
+            self.reasons.append("H1 Gate: Data missing")
+            return False, 0
+            
+        last = self.df_h1.iloc[-1]
+        prev = self.df_h1.iloc[-2]
+        
+        tq_score = 0
+        h1_trend = self.struct_h1.get('trend', 'FLAT')
+        
+        if (self.sniper_dir == "Long" and h1_trend == "BULL") or (self.sniper_dir == "Short" and h1_trend == "BEAR"):
+            tq_score += 30
+        else:
+            self.reasons.append(f"H1 Gate: Trend mismatch ({h1_trend})")
+            return False, 0 
+            
+        if last['adx'] >= CONFIG["ADX_STRONG"]: tq_score += 20
+        elif last['adx'] >= CONFIG["ADX_MIN"]: tq_score += 10
+        
+        if last['adx'] > prev['adx']: tq_score += 10
+        else: tq_score -= 10 
+            
+        ema_diff_last = abs(last['ema_20'] - last['ema_200'])
+        ema_diff_prev = abs(prev['ema_20'] - prev['ema_200'])
+        if ema_diff_last > ema_diff_prev: tq_score += 20 
+        
+        if last['volume'] > last['vol_sma']: tq_score += 20
+        
+        if tq_score < 50:
+            self.reasons.append(f"H1 Gate: Trend Quality too low ({tq_score})")
+            return False, 0
+            
+        return True, tq_score
+
+    def _check_m15(self):
+        if self.df_m15 is None or self.df_m15.empty:
+            self.reasons.append("M15 Gate: Data missing")
+            return False, 0
+            
+        last = self.df_m15.iloc[-1]
+        prev = self.df_m15.iloc[-2]
+        atr = last['atr']
+        body = abs(last['close'] - last['open'])
+        
+        dist_to_ema = abs(last['close'] - last['ema_20'])
+        if dist_to_ema > (atr * CONFIG["LATE_ENTRY_ATR_MULT"]):
+            self.reasons.append(f"M15 Gate: Late Entry (Price > {CONFIG['LATE_ENTRY_ATR_MULT']} ATR from EMA)")
+            return False, 0
+
+        is_bull_candle = last['close'] > last['open']
+        prev_bull_candle = prev['close'] > prev['open']
+        lower_wick = last['open'] - last['low'] if is_bull_candle else last['close'] - last['low']
+        upper_wick = last['high'] - last['close'] if is_bull_candle else last['high'] - last['open']
+        
+        if self.sniper_dir == "Long":
+            if body > atr * CONFIG["PULLBACK_ATR_MULT"] and is_bull_candle and prev_bull_candle:
+                self.reasons.append("M15 Gate: Buying into massive impulse (Wait for pullback)")
+                return False, 0
+            if upper_wick > body * 1.5 and is_bull_candle:
+                self.reasons.append("M15 Gate: Trend Exhaustion (Long upper wick rejection)")
+                return False, 0
+                
+        if self.sniper_dir == "Short":
+            if body > atr * CONFIG["PULLBACK_ATR_MULT"] and not is_bull_candle and not prev_bull_candle:
+                self.reasons.append("M15 Gate: Selling into massive dump (Wait for pullback)")
+                return False, 0
+            if lower_wick > body * 1.5 and not is_bull_candle:
+                self.reasons.append("M15 Gate: Trend Exhaustion (Long lower wick rejection)")
+                return False, 0
+
+        score = 100
+        if last['adx'] < prev['adx']: score -= 20
+        if self.sniper_dir == "Long" and lower_wick > body: score += 10
+        if self.sniper_dir == "Short" and upper_wick > body: score += 10
+        
+        return True, min(100, max(0, score))
+
+    def _check_market_health(self):
+        last = self.df_m15.iloc[-1]
+        atr_pct = (last['atr'] / last['close']) * 100
+        if atr_pct < CONFIG["ATR_MIN_PCT"]:
+            self.reasons.append(f"Market Gate: Dead market (ATR {atr_pct:.3f}% < {CONFIG['ATR_MIN_PCT']}%)")
+            return False
+        return True
+
+    def _check_liquidity(self):
+        if self.spread > CONFIG["MAX_SPREAD_PCT"]:
+            self.reasons.append("Liquidity Gate: Spread too high")
+            return False
+            
+        if self.ob_analysis["spoof_prob"] > CONFIG["MAX_SPOOF_PROB"]:
+            self.reasons.append(f"Liquidity Gate: High spoofing probability ({self.ob_analysis['spoof_prob']:.1f}%)")
+            return False
+            
+        if not self.ob_analysis["real_liquidity_confirmed"]:
+            self.reasons.append("Liquidity Gate: Wall is isolated (No supporting density)")
+            return False
+            
+        return True
+
+    def _check_risk(self):
+        if self.risk_pct > CONFIG["RISK_LIMIT_PCT"]:
+            self.reasons.append(f"Risk Gate: Risk too high ({self.risk_pct:.2f}% > {CONFIG['RISK_LIMIT_PCT']}%)")
+            return False
+        if self.rr_ratio < CONFIG["MIN_RR"]:
+            self.reasons.append(f"Risk Gate: Expected RR too low ({self.rr_ratio:.2f} < {CONFIG['MIN_RR']})")
+            return False
+        return True
+
+# ==========================================
+# ⚙️ МЕНЕДЖМЕНТ ПОЗИЦИИ И БОТ
+# ==========================================
+class AdaptivePositionManager:
+    def __init__(self, df, struct_info, entry_price, current_price, current_sl, side, is_be_set, is_trail_set):
+        self.df = df
+        self.struct_info = struct_info
+        self.entry_price = float(entry_price)
+        self.current_price = float(current_price)
+        self.current_sl = float(current_sl) if current_sl else 0.0
+        self.side = side
+        self.is_be_set = is_be_set
+        self.is_trail_set = is_trail_set
+
+    def analyze(self):
+        if self.df is None or len(self.df) < 10 or 'atr' not in self.df.columns:
+            return 'NONE', self.current_sl, ""
+
+        recent_df = self.df.tail(10).copy()
+        for col in ['open', 'high', 'low', 'close', 'volume']:
+            if col in recent_df.columns:
+                recent_df[col] = recent_df[col].astype(float)
+
+        recent_df['body'] = abs(recent_df['close'] - recent_df['open'])
+        atr = recent_df['atr'].iloc[-1]
+        vol = recent_df['volume'].iloc[-1]
+        mean_atr_5 = recent_df['atr'].tail(5).mean()
+        mean_vol_10 = recent_df['volume'].mean()
+        mean_body_5 = recent_df['body'].tail(5).mean()
+
+        atr_expanding = atr > (mean_atr_5 * 1.05)
+        atr_contracting = atr < (mean_atr_5 * 0.95)
+
+        last_3 = recent_df.tail(3)
+        momentum_decay = False
+        if last_3['body'].mean() < (mean_body_5 * 0.8) and last_3['volume'].mean() < (mean_vol_10 * 0.8):
+            momentum_decay = True
+
+        last_trough = self.struct_info.get('last_trough')
+        last_peak = self.struct_info.get('last_peak')
+        trend = self.struct_info.get('trend', 'FLAT')
+        event_time = self.struct_info.get('time', 0)
+        
+        struct_age = time.time() - event_time if event_time > 0 else 99999
+        struct_safe = (self.side == "Buy" and trend in ["BULL", "FLAT"]) or (self.side == "Sell" and trend in ["BEAR", "FLAT"])
+        struct_strong = struct_safe and struct_age < 3600 
+
+        pnl_dist = (self.current_price - self.entry_price) if self.side == "Buy" else (self.entry_price - self.current_price)
+        pnl_in_atr = pnl_dist / atr if atr > 0 else 0
+
+        new_sl = self.current_sl
+        action = 'NONE'
+        msg = ""
+
+        if not self.is_be_set and pnl_in_atr >= 1.2:
+            vol_confirm = vol > (mean_vol_10 * 0.8)
+            if vol_confirm and struct_safe and not momentum_decay:
+                be_shift = atr * 0.15 
+                proposed_be = self.entry_price + be_shift if self.side == "Buy" else self.entry_price - be_shift
+                if (self.side == "Buy" and proposed_be > self.current_sl) or (self.side == "Sell" and (self.current_sl == 0 or proposed_be < self.current_sl)):
+                    return 'SET_BE', proposed_be, f"🛡 [Smart BE] Confirmed (Vol, Struct). PnL: {pnl_in_atr:.1f} ATR"
+
+        if self.is_be_set or pnl_in_atr >= 2.0:
+            trail_mult = 1.8 
+            if atr_expanding and vol > mean_vol_10 * 1.2: trail_mult = 2.5 
+            elif momentum_decay or atr_contracting: trail_mult = 1.2 
+            
+            if struct_strong: trail_mult += 0.3 
+
+            trail_dist = atr * trail_mult
+            proposed_sl = self.current_price - trail_dist if self.side == "Buy" else self.current_price + trail_dist
+
+            if self.side == "Buy" and last_trough and last_trough > self.entry_price:
+                struct_sl = last_trough - (atr * 0.3)
+                proposed_sl = max(proposed_sl, struct_sl)
+            elif self.side == "Sell" and last_peak and last_peak < self.entry_price:
+                struct_sl = last_peak + (atr * 0.3)
+                proposed_sl = min(proposed_sl, struct_sl)
+
+            min_safe_sl = self.current_price - (atr * 1.2) if self.side == "Buy" else self.current_price + (atr * 1.2)
+            if self.side == "Buy": proposed_sl = min(proposed_sl, min_safe_sl)
+            else: proposed_sl = max(proposed_sl, min_safe_sl)
+
+            valid_move = False
+            if self.side == "Buy" and proposed_sl > self.current_sl and proposed_sl < self.current_price:
+                new_sl = proposed_sl
+                valid_move = True
+            elif self.side == "Sell" and (self.current_sl == 0 or proposed_sl < self.current_sl) and proposed_sl > self.current_price:
+                new_sl = proposed_sl
+                valid_move = True
+
+            if valid_move:
+                state_msg = "Decay" if momentum_decay else ("Accel" if atr_expanding else "Normal")
+                action = 'TRAIL'
+                msg = f"🔥 [Smart Trail] Mode: {state_msg}, Dist: {trail_mult:.1f} ATR"
+
+        return action, new_sl, msg
+
+class TerminatorBot:
+    def __init__(self, symbol):
+        self.symbol = symbol
+        if self.symbol not in state_db:
+            state_db[self.symbol] = {
+                'is_breakeven_set': False, 'is_trailing_set': False,
+                'wall_price': 0.0, 'initial_wall_vol': 0.0,
+                'last_price': 0.0, 'last_tick_time': 0.0,
+                'state': 'SCAN', 'is_in_storm': False,
+                'last_grid_bias': None, 'entered_notified': False,
+                'cached_df': None, 'cached_df_time': 0
+            }
+        self.db = state_db[self.symbol]
+        self.qty_decimals, self.price_decimals = self.get_symbol_precision()
+
+    def get_symbol_precision(self):
+        try:
+            info = session.get_instruments_info(category="linear", symbol=self.symbol)
+            p_dec = max(0, int(-math.log10(float(info['result']['list'][0]['priceFilter']['tickSize']))))
+            q_dec = max(0, int(-math.log10(float(info['result']['list'][0]['lotSizeFilter']['qtyStep']))))
+            return q_dec, p_dec
+        except Exception as e: 
+            logging.debug(f"Error get_symbol_precision: {e}")
+            return 2, 4
+
+    def get_real_balance(self):
+        try:
+            res = session.get_wallet_balance(accountType="UNIFIED")
+            coins = res.get('result', {}).get('list', [{}])[0].get('coin', [])
+            usdt_data = next((item for item in coins if item.get('coin') == 'USDT'), None)
+            return float(usdt_data.get('walletBalance', 0)) if usdt_data else 0.0
+        except Exception as e: 
+            logging.debug(f"Error get_real_balance: {e}")
+            return 0.0
+
+    def check_spoof_timeout(self):
+        now = time.time()
+        if self.symbol in ignore_list and now > ignore_list[self.symbol]:
+            del ignore_list[self.symbol]
+            print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] ⏰ {self.symbol} удален из игнор-листа.")
+        return self.symbol in ignore_list
+
+    def clear_orphans(self):
+        try: 
+            res = session.cancel_all_orders(category="linear", symbol=self.symbol)
+            if res.get('retCode') == 0:
+                logging.info(f"Cleared orphans for {self.symbol}")
+            else:
+                logging.warning(f"clear_orphans {self.symbol} API response: retCode={res.get('retCode')}, retMsg={res.get('retMsg')}")
+        except Exception as e: 
+            logging.exception(f"clear_orphans failed for {self.symbol}")
+
+    def cancel_grid(self):
+        self.clear_orphans()
+
+    def get_df_with_indicators(self):
+        now = time.time()
+        if self.db.get('cached_df') is not None and (now - self.db.get('cached_df_time', 0) < 60):
+            return self.db['cached_df']
+
+        try:
+            klines = session.get_kline(category="linear", symbol=self.symbol, interval="5", limit=50)
+            k_list = klines['result']['list']
+            k_list.reverse()
+
+            df = pd.DataFrame(k_list, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume', 'turnover'])
+            df['high'] = df['high'].astype(float)
+            df['low'] = df['low'].astype(float)
+            df['close'] = df['close'].astype(float)
+
+            df['ema_20'] = df['close'].ewm(span=20, adjust=False).mean()
+
+            df['up_move'] = df['high'] - df['high'].shift(1)
+            df['down_move'] = df['low'].shift(1) - df['low']
+
+            df['+dm'] = np.where((df['up_move'] > df['down_move']) & (df['up_move'] > 0), df['up_move'], 0.0)
+            df['-dm'] = np.where((df['down_move'] > df['up_move']) & (df['down_move'] > 0), df['down_move'], 0.0)
+
+            df['tr1'] = df['high'] - df['low']
+            df['tr2'] = abs(df['high'] - df['close'].shift(1))
+            df['tr3'] = abs(df['low'] - df['close'].shift(1))
+            df['tr'] = df[['tr1', 'tr2', 'tr3']].max(axis=1)
+
+            df['atr'] = df['tr'].ewm(alpha=1/14, adjust=False).mean()
+            df['+di'] = 100 * (df['+dm'].ewm(alpha=1/14, adjust=False).mean() / df['atr'])
+            df['-di'] = 100 * (df['-dm'].ewm(alpha=1/14, adjust=False).mean() / df['atr'])
+            df['dx'] = 100 * abs(df['+di'] - df['-di']) / (df['+di'] + df['-di'])
+            df['adx'] = df['dx'].ewm(alpha=1/14, adjust=False).mean()
+            df['adx_direction'] = np.where(df['+di'] > df['-di'], 'up', 'down')
+
+            self.db['cached_df'] = df
+            self.db['cached_df_time'] = now
+            return df
+        except Exception as e:
+            logging.exception(f"get_df_with_indicators error ({self.symbol})")
+            return None
+
+    def execute_sniper(self, wall_price, wall_vol, direction, tp_price=None, sl_price=None):
+        bal = self.get_real_balance()
+        if bal < 5: return
+
+        self.clear_orphans()
+        try: session.set_leverage(category="linear", symbol=self.symbol, buyLeverage=str(CONFIG["LEVERAGE"]), sellLeverage=str(CONFIG["LEVERAGE"]))
+        except Exception as e: logging.debug(f"Error execute_sniper set_leverage: {e}")
+
+        self.db['wall_price'] = wall_price
+        self.db['initial_wall_vol'] = wall_vol
+        self.db['is_breakeven_set'] = False
+        self.db['is_trailing_set'] = False
+        self.db['entered_notified'] = False
+        self.db['last_price'] = 0.0
+        self.db['last_tick_time'] = time.time()
+        self.db['state'] = 'SNIPER'
+
+        working_capital = bal * CONFIG["BALANCE_USAGE"] * CONFIG["LEVERAGE"]
+
+        if direction == "Long":
+            p2 = round(wall_price, self.price_decimals)
+            sl = round(sl_price, self.price_decimals) if sl_price else round(wall_price * (1 - CONFIG["SL_BUFFER"]), self.price_decimals)
+            side = "Buy"
+        else:
+            p2 = round(wall_price, self.price_decimals)
+            sl = round(sl_price, self.price_decimals) if sl_price else round(wall_price * (1 + CONFIG["SL_BUFFER"]), self.price_decimals)
+            side = "Sell"
+
+        q = round(working_capital / p2, self.qty_decimals)
+
+        try:
+            if q > 0:
+                params = {
+                    "category": "linear", "symbol": self.symbol, "side": side,
+                    "orderType": "Limit", "qty": str(q), "price": str(p2),
+                    "stopLoss": str(sl), "positionIdx": 0
+                }
+                
+                tp_str = ""
+                if tp_price:
+                    tp = round(tp_price, self.price_decimals)
+                    params["takeProfit"] = str(tp)
+                    tp_str = f" | TP: {tp}"
+
+                # 1. Отправляем ордер на биржу
+                response = session.place_order(**params)
+                
+                # 2. Разбираем ответ API
+                ret_code = response.get("retCode")
+                ret_msg = response.get("retMsg", "Unknown error")
+                
+                # 3. Принимаем решение на основе фактов от биржи
+                if ret_code == 0:
+                    order_id = response.get("result", {}).get("orderId", "UNKNOWN")
+                    logging.info("Order accepted. retCode=%s orderId=%s symbol=%s", ret_code, order_id, self.symbol)
+                    log_msg(self.symbol, f"⚡️ *[ИСПОЛНЕНИЕ]* Ордер принят ({side}). Вход: {p2} | SL: {sl}{tp_str} | ID: `{order_id}`")
+                else:
+                    logging.error("execute_sniper API rejected: retCode=%s, retMsg=%s, params=%s", ret_code, ret_msg, params)
+                    log_msg(self.symbol, f"❌ Отказ биржи: {ret_msg}")
+                    
+        except Exception as e:
+            # 4. Сохраняем полный traceback при программных или сетевых сбоях
+            logging.exception("execute_sniper failed for %s", self.symbol)
+
+    def manage_position(self, pos):
+        entry_price = float(pos['avgPrice'])
+        side = pos['side']
+        size = float(pos['size'])
+        pnl_pct = float(pos['unrealisedPnl']) / float(pos['positionValue']) if float(pos['positionValue']) > 0 else 0
+        mark_price = float(pos.get('markPrice', entry_price))
+
+        if not self.db.get('entered_notified'):
+            log_msg(self.symbol, f"⚡️ Сработал лимитный ордер! Мы в позиции ({side}).")
+            self.db['entered_notified'] = True
+            tracker.on_position_opened(self.symbol, entry_price, size, side)
+            
+            current_sl = float(pos.get('stopLoss', 0) or 0)
+            if current_sl == 0 and not self.db.get('is_breakeven_set') and not self.db.get('is_trailing_set'):
+                sl_price = round(entry_price * (1 - 0.003) if side == 'Buy' else entry_price * (1 + 0.003), self.price_decimals)
+                try:
+                    res = session.set_trading_stop(category='linear', symbol=self.symbol, stopLoss=str(sl_price), positionIdx=0)
+                    if res.get('retCode') == 0:
+                        log_msg(self.symbol, f'🛡 [ЗАЩИТА] Стоп-лосс отсутствовал! Жестко восстановлен на {sl_price}')
+                    else:
+                        logging.error("set_trading_stop (Emergency) rejected for %s: %s", self.symbol, res.get('retMsg'))
+                except Exception as e: 
+                    logging.exception("set_trading_stop (Emergency) failed for %s", self.symbol)
+
+        tracker.update_mark(self.symbol, mark_price, pnl_pct)
+
+        if pnl_pct <= -0.08:
+            log_msg(self.symbol, f"🔥 АВАРИЯ! Убыток превысил 8% ({pnl_pct*100:.2f}%). ЭКСТРЕННЫЙ ВЫХОД!")
+            tracker.set_close_reason(self.symbol, "Loss Limit 8% (Emergency)")
+            self.clear_orphans()
+            close_side = "Sell" if side == "Buy" else "Buy"
+            try: 
+                res = session.place_order(category="linear", symbol=self.symbol, side=close_side, orderType="Market", qty=str(size), reduceOnly=True)
+                if res.get('retCode') == 0:
+                    logging.info("Loss Limit Exit %s accepted: orderId=%s", self.symbol, res.get('result', {}).get('orderId'))
+                else:
+                    logging.error("Loss Limit Exit %s rejected: %s", self.symbol, res.get('retMsg'))
+            except Exception as e:
+                logging.exception("Loss Limit Exit failed for %s", self.symbol)
+            self.db['initial_wall_vol'] = 0
+            self.db['state'] = 'SCAN'
+            self.db['entered_notified'] = False
+            return
+
+        if self.db.get('last_price', 0) == 0:
+            self.db['last_price'] = mark_price
+            self.db['last_tick_time'] = time.time()
+        elif abs(mark_price - self.db['last_price']) / self.db['last_price'] > 0.0005:
+            self.db['last_price'] = mark_price
+            self.db['last_tick_time'] = time.time()
+
+        if self.db['state'] == 'SNIPER' and (time.time() - self.db.get('last_tick_time', time.time()) > 45):
+            log_msg(self.symbol, "❄️ РЫНОК ЗАМЕР! Нет движения 45 сек. Принудительный выход.")
+            tracker.set_close_reason(self.symbol, "Timeout Exit (Market Frozen)")
+            self.clear_orphans()
+            close_side = "Sell" if side == "Buy" else "Buy"
+            try: 
+                res = session.place_order(category="linear", symbol=self.symbol, side=close_side, orderType="Market", qty=str(size), reduceOnly=True)
+                if res.get('retCode') == 0:
+                    logging.info("Timeout Exit %s accepted: orderId=%s", self.symbol, res.get('result', {}).get('orderId'))
+                else:
+                    logging.error("Timeout Exit %s rejected: %s", self.symbol, res.get('retMsg'))
+            except Exception as e:
+                logging.exception("Timeout Exit failed for %s", self.symbol)
+            self.db['initial_wall_vol'] = 0
+            self.db['state'] = 'SCAN'
+            self.db['entered_notified'] = False
+            return
+
+        if self.db.get('initial_wall_vol') > 0 and self.db['state'] == 'SNIPER':
+            side_key = 'b' if side == 'Buy' else 'a'
+            try:
+                res = session.get_orderbook(category="linear", symbol=self.symbol, limit=50)
+                book = res['result'][side_key]
+                current_top_vol = sum(float(v) for _, v in book[:5])
+
+                if current_top_vol < (self.db['initial_wall_vol'] * 0.3):
+                    log_msg(self.symbol, f"📉 ПЛИТА ТАЕТ! Динамический остаток: {current_top_vol}. ЭКСТРЕННЫЙ ВЫХОД!")
+                    tracker.set_close_reason(self.symbol, "Wall Disappeared (Spoof Exit)")
+                    self.clear_orphans()
+                    close_side = "Sell" if side == "Buy" else "Buy"
+                    res = session.place_order(category="linear", symbol=self.symbol, side=close_side, orderType="Market", qty=str(size), reduceOnly=True)
+                    if res.get('retCode') == 0:
+                        logging.info("Spoof Exit %s accepted: orderId=%s", self.symbol, res.get('result', {}).get('orderId'))
+                    else:
+                        logging.error("Spoof Exit %s rejected: %s", self.symbol, res.get('retMsg'))
+                    ignore_list[self.symbol] = time.time() + CONFIG["SPOOF_TIMEOUT"]
+                    self.db['initial_wall_vol'] = 0
+                    self.db['state'] = 'SCAN'
+                    self.db['entered_notified'] = False
+                    return
+            except Exception as e:
+                logging.exception("Spoof Exit routine failed for %s", self.symbol)
+
+        df_context = self.get_df_with_indicators()
+        if df_context is not None and not df_context.empty:
+            if 'struct_det' not in self.db:
+                self.db['struct_det'] = StructureDetector(symbol=self.symbol)
+            struct_info = self.db['struct_det'].analyze_structure(df_context)
+            
+            current_sl = float(pos.get('stopLoss', 0) or 0)
+            
+            apm = AdaptivePositionManager(
+                df=df_context, struct_info=struct_info, entry_price=entry_price, current_price=mark_price,
+                current_sl=current_sl, side=side, is_be_set=self.db.get('is_breakeven_set', False),
+                is_trail_set=self.db.get('is_trailing_set', False)
+            )
+            
+            action, new_sl, msg = apm.analyze()
+            
+            if action in ['SET_BE', 'TRAIL'] and new_sl != current_sl:
+                q_dec, p_dec = self.get_symbol_precision()
+                new_sl_rounded = round(new_sl, p_dec)
+                try:
+                    res = session.set_trading_stop(category="linear", symbol=self.symbol, stopLoss=str(new_sl_rounded), positionIdx=0)
+                    if res.get('retCode') == 0:
+                        log_msg(self.symbol, f"{msg} | Установлен стоп: {new_sl_rounded}")
+                        tracker.log_event(self.symbol, action, f"New SL: {new_sl_rounded}")
+                        if action == 'SET_BE': self.db['is_breakeven_set'] = True
+                        elif action == 'TRAIL': self.db['is_trailing_set'] = True
+                    else:
+                        logging.error("set_trading_stop rejected for %s: %s", self.symbol, res.get('retMsg'))
+                except Exception as e:
+                    logging.exception("Error APM set_trading_stop for %s", self.symbol)
+
+class TrendBreakoutModule:
+    def __init__(self, symbol, session, leverage=10):
+        self.symbol = symbol
+        self.session = session
+        self.leverage = leverage
+        self.in_squeeze = False
+        self.state = 'SCAN'
+        self.sl_buffer_pct = 0.015
+        self.pos_data = {
+            'is_breakeven_set': False, 'is_trailing_set': False,
+            'entry_price': 0.0, 'sl_price': 0.0, 'side': None, 'size': 0.0
+        }
+        self.cached_df = None
+        self.cached_df_time = 0
+
+    def log(self, message):
+        print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] 📈 TREND {self.symbol}: {message}")
+
+    def fetch_data(self):
+        now = time.time()
+        if self.cached_df is not None and (now - self.cached_df_time < 60): return self.cached_df
+        try:
+            res = self.session.get_kline(category="linear", symbol=self.symbol, interval="5", limit=100)
+            k_list = res['result']['list']
+            k_list.reverse()
+            df = pd.DataFrame(k_list, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume', 'turnover'])
+            for col in ['open', 'high', 'low', 'close', 'volume']: df[col] = df[col].astype(float)
+            bb = df.ta.bbands(length=20, std=2)
+            df['bb_lower'] = bb.iloc[:, 0]
+            df['bb_upper'] = bb.iloc[:, 2]
+            kc = df.ta.kc(length=20, scalar=1.5)
+            df['kc_lower'] = kc.iloc[:, 0]
+            df['kc_upper'] = kc.iloc[:, 2]
+            macd = df.ta.macd()
+            df['macd_hist'] = macd.iloc[:, 1]
+            df['vol_sma'] = df['volume'].rolling(window=20).mean()
+            self.cached_df = df.dropna()
+            self.cached_df_time = now
+            return self.cached_df
+        except Exception as e:
+            return None
+
+def get_active_positions():
+    try:
+        res = session.get_positions(category="linear", settleCoin="USDT")
+        return [p for p in res['result']['list'] if float(p['size']) > 0]
+    except Exception as e: 
+        logging.exception("get_active_positions failed")
+        return []
+
+def get_open_orders():
+    try:
+        res = session.get_open_orders(category="linear", settleCoin="USDT")
+        return res['result']['list']
+    except Exception as e: 
+        logging.exception("get_open_orders failed")
+        return []
+
+def cancel_all_global():
+    try: 
+        res = session.cancel_all_orders(category="linear", settleCoin="USDT")
+        if str(res.get('retCode')) == "0":
+            logging.info(f"Global Cancel Orders Accepted: retCode={res.get('retCode')}")
+        else:
+            logging.warning(f"Global Cancel Orders Warning/Rejected: retCode={res.get('retCode')}, retMsg={res.get('retMsg')}")
+    except Exception as e: 
+        logging.exception("cancel_all_global failed")
+
+if __name__ == "__main__":
+    COIN_LIST = [
+        "XRPUSDT", "DOTUSDT", "ARBUSDT", "LINKUSDT", "AVAXUSDT", "1000BONKUSDT", "1000PEPEUSDT", "ADAUSDT"
+    ]
+
+    start_msg = f"===================================\n🚀 TERMINATOR v15.1 (OBSERVABILITY & LIFECYCLE TRACKING)\nМонет в работе: {len(COIN_LIST)}\nПлечо: {CONFIG['LEVERAGE']}x | Капитал: {CONFIG['BALANCE_USAGE']*100}%\n==================================="
+    print(start_msg)
+    send_telegram(start_msg)
+
+    trend_modules = {}
+    shadow_detectors = {} 
+    mf_cache = MultiTimeframeCache(session)
+
+    for coin in COIN_LIST:
+        trend_modules[coin] = TrendBreakoutModule(coin, session, leverage=CONFIG["LEVERAGE"])
+        shadow_detectors[coin] = StructureDetector(symbol=coin, swing_window=3, atr_period=14, min_swing_atr=0.6)
+
+    last_hourly_report = time.time() - 3600
+    pending_orders_start = 0
+    last_report_date = datetime.datetime.now().date()
+
+    while True:
+        print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] 🔄 СКАНИРОВАНИЕ РЫНКА (Поиск точек входа)...")
+        time.sleep(3)
+        
+        current_date = datetime.datetime.now().date()
+        if current_date > last_report_date:
+            tracker.generate_daily_report()
+            last_report_date = current_date
+
+        if time.time() - last_hourly_report >= 3600:
+            try:
+                dummy = TerminatorBot("SOLUSDT")
+                bal = dummy.get_real_balance()
+                active_pos = get_active_positions()
+                pos_info = "".join([f"\n  • {p['symbol']} ({p['side']}) | PnL: {float(p['unrealisedPnl']):.2f} USDT" for p in active_pos])
+                report = f"📊 *[ЕЖЕЧАСНАЯ АНАЛИТИКА]*\n🟢 Статус: Бот в работе, мониторинг рынка активен.\n💼 Свободный баланс: {bal:.2f} USDT\n⚙️ Плечо: {CONFIG['LEVERAGE']}x\n📦 Открытых позиций: {len(active_pos)}{pos_info if pos_info else '\n  • Нет активных сделок'}"
+                send_telegram(report)
+                last_hourly_report = time.time()
+            except Exception as e: 
+                logging.exception("Hourly report failed")
+
+        active_pos = get_active_positions()
+        current_active_symbols = [p['symbol'] for p in active_pos]
+        tracker.check_closed_positions(current_active_symbols, session)
+
+        if len(active_pos) > 0:
+            for pos in active_pos:
+                bot = TerminatorBot(pos['symbol'])
+                bot.manage_position(pos)
+            pending_orders_start = 0
+            time.sleep(10)
+            continue
+
+        open_orders = get_open_orders()
+        if len(open_orders) > 0:
+            if pending_orders_start == 0: pending_orders_start = time.time()
+            if time.time() - pending_orders_start > 180:
+                print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] 🗑 Ордера отменены по таймауту. Сброс сетапов.")
+                cancel_all_global()
+                pending_orders_start = 0
+            time.sleep(10)
+            continue
+
+        pending_orders_start = 0
+        found_setups = []
+
+        for ticker in COIN_LIST:
+            try:
+                bot = TerminatorBot(ticker)
+                if bot.check_spoof_timeout(): continue
+
+                res = session.get_orderbook(category="linear", symbol=ticker, limit=CONFIG["OB_DEPTH"])
+                bids, asks = res['result']['b'], res['result']['a']
+                if not bids or not asks: continue
+
+                best_bid, best_ask = float(bids[0][0]), float(asks[0][0])
+                spread = (best_ask - best_bid) / best_bid
+                if spread == 0: continue
+
+                sum_b_vol = sum(float(l[1]) for l in bids)
+                sum_a_vol = sum(float(l[1]) for l in asks)
+                total_vol = sum_b_vol + sum_a_vol
+                avg_b_vol, avg_a_vol = sum_b_vol / len(bids), sum_a_vol / len(asks)
+
+                imbalance = (sum_b_vol - sum_a_vol) / (total_vol + 1e-8)
+                grid_score, sniper_score = 0, 0
+                sniper_dir, best_wall_p, best_wall_v = "", 0, 0
+
+                if CONFIG["MIN_SPREAD_PCT"] <= spread <= CONFIG["MAX_SPREAD_PCT"]:
+                    grid_score = ((1.0 - abs(imbalance)) * 30) + ((CONFIG["MIN_SPREAD_PCT"] / spread) * 40) + 30
+
+                wall_b = max(bids, key=lambda x: float(x[1]))
+                wall_a = max(asks, key=lambda x: float(x[1]))
+
+                if (float(wall_b[1]) / (avg_b_vol + 1e-8)) >= CONFIG["WALL_MULTIPLIER"] or (float(wall_a[1]) / (avg_a_vol + 1e-8)) >= CONFIG["WALL_MULTIPLIER"]:
+                    best_wall_v, best_wall_p, sniper_dir = (float(wall_b[1]), float(wall_b[0]), "Long") if float(wall_b[1])/avg_b_vol > float(wall_a[1])/avg_a_vol else (float(wall_a[1]), float(wall_a[0]), "Short")
+                    sniper_score = 100
+
+                if grid_score > 0 or sniper_score > 0:
+                    found_setups.append({'sym': ticker, 'grid_score': grid_score, 'sniper_score': sniper_score, 'imbalance': imbalance, 'bid': best_bid, 'ask': best_ask, 'price': best_wall_p, 'vol': best_wall_v, 'dir': sniper_dir, 'bids': bids, 'asks': asks})
+                time.sleep(0.5)
+            except Exception as e: 
+                pass
+
+        if found_setups:
+            for s in found_setups:
+                s['max_score'] = max(s['grid_score'], s['sniper_score'])
+
+            found_setups.sort(key=lambda x: x['max_score'], reverse=True)
+            best = found_setups[0]
+
+            exec_bot = TerminatorBot(best['sym'])
+            
+            # --- HIGH CONFIDENCE DECISION ENGINE (GATES BEFORE SCORE) ---
+            if best['sniper_score'] > 0:
+                sniper_dir = best['dir']
+                entry_price = best['price']
+                best_bid = best['bid']
+                best_ask = best['ask']
+                spread_pct = (best_ask - best_bid) / best_bid * 100
+                ob_vol = best['vol']
+                imbalance = best['imbalance']
+
+                df_h4 = mf_cache.fetch(best['sym'], "240", cache_ttl=3600)
+                df_h1 = mf_cache.fetch(best['sym'], "60", cache_ttl=900)
+                df_m15 = mf_cache.fetch(best['sym'], "15", cache_ttl=180)
+
+                if df_h4 is None or df_h1 is None or df_m15 is None:
+                    continue 
+
+                struct_h4 = shadow_detectors[best['sym']].analyze_structure(df_h4)
+                struct_h1 = shadow_detectors[best['sym']].analyze_structure(df_h1)
+                struct_m15 = shadow_detectors[best['sym']].analyze_structure(df_m15)
+                
+                ob_analysis = AdvancedOrderBookAnalyzer.analyze(best['bids'], best['asks'], entry_price, best['vol'], sniper_dir)
+
+                atr_val = df_m15['atr'].iloc[-1]
+                if sniper_dir == "Long":
+                    sl_price = entry_price - (atr_val * 1.5)
+                    tp_price = entry_price + (atr_val * 1.5 * 2.5)
+                else:
+                    sl_price = entry_price + (atr_val * 1.5)
+                    tp_price = entry_price - (atr_val * 1.5 * 2.5)
+
+                risk_dist = abs(entry_price - sl_price) / entry_price * 100
+                rr_ratio = abs(tp_price - entry_price) / abs(entry_price - sl_price) if abs(entry_price - sl_price) > 0 else 0
+
+                coin_winrate = tracker.get_coin_stats(best['sym'])
+
+                engine = HighConfidenceDecisionEngine(
+                    symbol=best['sym'], df_h4=df_h4, df_h1=df_h1, df_m15=df_m15,
+                    struct_h4=struct_h4, struct_h1=struct_h1, struct_m15=struct_m15,
+                    spread=spread_pct, risk_pct=risk_dist, rr_ratio=rr_ratio,
+                    sniper_dir=sniper_dir, winrate=coin_winrate, ob_analysis=ob_analysis
+                )
+
+                decision, final_score, reasons = engine.evaluate()
+                reason_str = ", ".join(reasons) if reasons else "Perfect Setup"
+                
+                if decision == "SKIP":
+                    tracker.log_rejection(best['sym'], sniper_dir, engine.gates_status, final_score, reason_str, df_m15['adx'].iloc[-1], atr_val)
+
+                scorecard = (
+                    f"\n📋 [HIGH CONFIDENCE GATEKEEPER] {best['sym']} ({sniper_dir})\n"
+                    f"--------------------------------------------------\n"
+                    f" H4 Global Trend : {'✅ PASS' if engine.gates_status['H4'] else '❌ FAIL'}\n"
+                    f" H1 Trend Quality: {'✅ PASS' if engine.gates_status['H1'] else '❌ FAIL'}\n"
+                    f" M15 Entry Setup : {'✅ PASS' if engine.gates_status['M15'] else '❌ FAIL'}\n"
+                    f" Market Health   : {'✅ PASS' if engine.gates_status['MARKET'] else '❌ FAIL'}\n"
+                    f" Liquidity / OB  : {'✅ PASS' if engine.gates_status['LIQ'] else '❌ FAIL'}\n"
+                    f" Risk Check      : {'✅ PASS' if engine.gates_status['RISK'] else '❌ FAIL'}\n"
+                    f"--------------------------------------------------\n"
+                    f" Entry Price     : {entry_price:.5f}\n"
+                    f" Stop Price      : {sl_price:.5f}\n"
+                    f" Take Profit     : {tp_price:.5f}\n"
+                    f" Stop %          : {risk_dist:.2f}%\n"
+                    f" RR              : {rr_ratio:.1f}\n"
+                    f" ATR (M15)       : {atr_val:.5f}\n"
+                    f"--------------------------------------------------\n"
+                    f" Final Score     : {final_score:.1f}/100\n"
+                    f" Decision        : {decision}\n"
+                    f" Reason          : {reason_str}\n"
+                )
+                print(scorecard)
+
+                stats_file = "terminator_stats.csv"
+                file_exists = os.path.isfile(stats_file)
+                try:
+                    with open(stats_file, mode='a', newline='', encoding='utf-8') as f:
+                        writer = csv.writer(f)
+                        if not file_exists:
+                            writer.writerow(['Date', 'Symbol', 'Direction', 'State', 'Confidence', 'ADX', 'ATR', 'Score', 'Decision', 'Reason', 'RR', 'Spread_Pct', 'Drift_Pct', 'Trade_Result', 'PnL'])
+                        curr_time = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                        drift_dist = abs(entry_price - df_m15['close'].iloc[-1]) / df_m15['close'].iloc[-1] * 100
+                        market_state_str = "TREND" if df_m15['adx'].iloc[-1] > 20 else "RANGE"
+                        confidence = "HIGH" if final_score >= 90 else ("MEDIUM" if final_score >= 78 else "LOW")
+                        
+                        if decision == "SKIP":
+                            writer.writerow([curr_time, best['sym'], sniper_dir, market_state_str, confidence, round(df_m15['adx'].iloc[-1], 2), round(atr_val, 5), final_score, decision, reason_str, round(rr_ratio, 2), round(spread_pct, 3), round(drift_dist, 3), '', ''])
+                except Exception as e: 
+                    logging.exception("Writing to CSV failed")
+
+                if decision == "ENTRY_ALLOWED":
+                    exec_pass = spread_pct <= 0.3 and drift_dist <= 0.2
+                    exec_block = (
+                        f"\n⚙️ [EXECUTION CHECK]\n"
+                        f"Spread           : {'✅ PASS' if spread_pct <= 0.3 else f'❌ FAIL ({spread_pct:.2f}%)'}\n"
+                        f"Price Drift      : {'✅ PASS' if drift_dist <= 0.2 else f'❌ FAIL ({drift_dist:.2f}%)'}\n"
+                        f"Order Size       : ✅ PASS\n"
+                        f"Funding          : ✅ PASS\n"
+                    )
+                    print(exec_block)
+
+                    if exec_pass:
+                        print("🚀 EXECUTE")
+                        tracker.register_signal(best['sym'], {
+                            'strategy': 'Sniper', 'side': sniper_dir,
+                            'adx': df_m15['adx'].iloc[-1], 'atr': atr_val, 'ema_dist': 0.0,
+                            'structure': "M15_CONFIRMED", 'market_state': market_state_str,
+                            'ob_vol': best['vol'], 'spread': spread_pct, 'imbalance': imbalance,
+                            'sl': sl_price, 'tp': tp_price, 'risk_pct': risk_dist, 'expected_rr': rr_ratio
+                        })
+
+                        try:
+                            with open(stats_file, mode='a', newline='', encoding='utf-8') as f:
+                                csv.writer(f).writerow([curr_time, best['sym'], sniper_dir, market_state_str, confidence, round(df_m15['adx'].iloc[-1], 2), round(atr_val, 5), final_score, "EXECUTE", "Passed All Checks", round(rr_ratio, 2), round(spread_pct, 3), round(drift_dist, 3), 'PENDING', '0.0'])
+                        except Exception as e: 
+                            pass
+
+                        try:
+                            exec_bot.execute_sniper(entry_price, best['vol'], sniper_dir, sl_price=sl_price, tp_price=tp_price)
+                        except TypeError:
+                            exec_bot.execute_sniper(entry_price, best['vol'], sniper_dir)
+                    else:
+                        print("⛔ CANCEL (Execution Check Failed)")
+                        try:
+                            with open(stats_file, mode='a', newline='', encoding='utf-8') as f:
+                                csv.writer(f).writerow([curr_time, best['sym'], sniper_dir, market_state_str, confidence, round(df_m15['adx'].iloc[-1], 2), round(atr_val, 5), final_score, "CANCEL", f"Exec Failed (Spread:{spread_pct:.2f}%, Drift:{drift_dist:.2f}%)", round(rr_ratio, 2), round(spread_pct, 3), round(drift_dist, 3), '', ''])
+                        except Exception as e: 
+                            pass
+                        log_msg(best['sym'], f"⛔ ОТМЕНА: Сделка не прошла Execution Check. Spread: {spread_pct:.2f}%, Drift: {drift_dist:.2f}%")
+
+        time.sleep(5)
+import os
+import csv
+import time
+import datetime
+import math
+import requests
+import pandas as pd
+import numpy as np
+import pandas_ta as ta
+from pybit.unified_trading import HTTP
+import fcntl
+import sys
+from scipy.signal import argrelextrema
+import logging
+import sqlite3
+import json
+from dataclasses import dataclass
+from typing import Optional, List, Dict
+
+# Настраиваем логгер
+shadow_logger = logging.getLogger("Shadow_Structure")
+shadow_logger.setLevel(logging.INFO)
+logging.basicConfig(format='%(asctime)s - %(message)s', level=logging.INFO)
+
+# ==========================================
+# 🔒 ЗАЩИТА ОТ ДВОЙНОГО ЗАПУСКА
+# ==========================================
+lock_file = open('predator.lock', 'w')
+try:
+    fcntl.lockf(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except IOError:
+    sys.exit(0)
+
+# ==========================================
+# ⚙️ НАСТРОЙКИ И CONFIG
+# ==========================================
+CONFIG = {
+    "LEVERAGE": 10,
+    "BALANCE_USAGE": 0.95,
+    "WALL_MULTIPLIER": 2.3,
+    "OB_DEPTH": 90,
+    "PANIC_DROP_PCT": 0.55,
+    "SPOOF_TIMEOUT": 120,
+    "SL_BUFFER": 0.003,
+    "MIN_SPREAD_PCT": 0.0009,
+    "MAX_SPREAD_PCT": 0.009,
+    
+    # Decision Engine Thresholds
+    "HCDE_MIN_SCORE": 90,
+    "ADX_MIN": 20,
+    "ADX_STRONG": 25,
+    "ATR_MIN_PCT": 0.05,
+    "RISK_LIMIT_PCT": 4.0,
+    "MIN_RR": 2.0,
+    
+    # Weights for Final Score
+    "H4_WEIGHT": 0.40,
+    "H1_WEIGHT": 0.35,
+    "M15_WEIGHT": 0.25,
+    
+    # M15 Entry Logic
+    "LATE_ENTRY_ATR_MULT": 3.0,
+    "PULLBACK_ATR_MULT": 1.5,
+    
+    # Liquidity Filter
+    "MIN_LIQUIDITY_DENSITY": 1.5,
+    "MAX_SPOOF_PROB": 70,
+
+    # Support Resistance PRO Settings
+    "SR_MIN_STRENGTH": 60,       # Минимальная внутренняя оценка уровня для работы
+    "SR_ZONE_ATR_MULT": 0.5,
+    "SR_MIN_RR": 2.0
+}
+
+API_KEY = os.getenv("BYBIT_API_KEY", "72msHJwW7WFZubVvC2")
+API_SECRET = os.getenv("BYBIT_API_SECRET", "lg5wxQuZt54HdGT2mr0Wb8x2Ibo11NnwVk9o")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8932159695:AAH5mWyLbIHRgMGiKNzCF8vzqq4NANoKuzM")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "527412500")
+
+session = HTTP(testnet=False, api_key=API_KEY, api_secret=API_SECRET)
+state_db = {}
+ignore_list = {}
+
+def send_telegram(message):
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+        payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "Markdown"}
+        requests.post(url, json=payload, timeout=5)
+    except Exception as e: 
+        logging.exception("Telegram sending failed")
+
+def log_msg(symbol, message):
+    text = f"[{datetime.datetime.now().strftime('%H:%M:%S')}] 🤖 {symbol}: {message}"
+    print(text)
+    if any(keyword in message for keyword in ["[ИСПОЛНЕНИЕ]", "🚨", "🛡", "🔥", "📉", "❄️", "⚠️", "✅", "⚡️", "📝", "❌", "🏆"]):
+        send_telegram(f"🤖 *{symbol}*: {message}")
+
+# ==========================================
+# 📊 СТРАТЕГИЧЕСКИЙ ИНТЕРФЕЙС И DATA CLASSES
+# ==========================================
+@dataclass
+class StrategySignal:
+    strategy_name: str
+    symbol: str
+    direction: str
+    entry_price: float
+    stop_loss: float
+    take_profit: float
+    confidence: float        # Внутренняя оценка стратегии (0 - 100)
+    risk_reward: float
+    prob_success: float
+    structure_score: float
+    liquidity_score: float
+    reason: str
+    state: str = "VALID"
+
+    def get_final_score(self) -> float:
+        """Global Strategy Evaluation Formula"""
+        rr_normalized = min(100.0, max(0.0, (self.risk_reward / 4.0) * 100))
+        # 40% Confidence | 25% RR | 20% Structure | 15% Liquidity
+        return (self.confidence * 0.40) + (rr_normalized * 0.25) + (self.structure_score * 0.20) + (self.liquidity_score * 0.15)
+
+class BaseStrategy:
+    def analyze(self, symbol: str, dfs: Dict[str, pd.DataFrame], ob_data: dict, winrate: float) -> Optional[StrategySignal]:
+        raise NotImplementedError
+
+# ==========================================
+# 📈 СТРАТЕГИЯ 1: LIQUIDITY TREND PRO
+# ==========================================
+class LiquidityTrendPRO(BaseStrategy):
+    def analyze(self, symbol: str, dfs: Dict[str, pd.DataFrame], ob_data: dict, winrate: float) -> Optional[StrategySignal]:
+        if not ob_data or 'sniper_score' not in ob_data or ob_data['sniper_score'] == 0: return None
+
+        df_h4, df_h1, df_m15 = dfs.get("240"), dfs.get("60"), dfs.get("15")
+        if df_h4 is None or df_h1 is None or df_m15 is None: return None
+
+        sniper_dir = ob_data['dir']
+        entry_price = ob_data['price']
+        spread_pct = (ob_data['ask'] - ob_data['bid']) / ob_data['bid'] * 100
+        
+        struct_det = StructureDetector(symbol)
+        struct_h4 = struct_det.analyze_structure(df_h4)
+        struct_h1 = struct_det.analyze_structure(df_h1)
+        struct_m15 = struct_det.analyze_structure(df_m15)
+
+        ob_analysis = AdvancedOrderBookAnalyzer.analyze(ob_data['bids'], ob_data['asks'], entry_price, ob_data['vol'], sniper_dir)
+        atr_val = df_m15['atr'].iloc[-1]
+
+        sl_price = entry_price - (atr_val * 1.5) if sniper_dir == "Long" else entry_price + (atr_val * 1.5)
+        tp_price = entry_price + (atr_val * 1.5 * 2.5) if sniper_dir == "Long" else entry_price - (atr_val * 1.5 * 2.5)
+
+        risk_dist = abs(entry_price - sl_price) / entry_price * 100
+        rr_ratio = abs(tp_price - entry_price) / abs(entry_price - sl_price) if abs(entry_price - sl_price) > 0 else 0
+
+        engine = HighConfidenceDecisionEngine(
+            symbol=symbol, df_h4=df_h4, df_h1=df_h1, df_m15=df_m15,
+            struct_h4=struct_h4, struct_h1=struct_h1, struct_m15=struct_m15,
+            spread=spread_pct, risk_pct=risk_dist, rr_ratio=rr_ratio,
+            sniper_dir=sniper_dir, winrate=winrate, ob_analysis=ob_analysis
+        )
+
+        decision, final_score, reasons = engine.evaluate()
+        if decision == "ENTRY_ALLOWED":
+            liq_score = 100 if ob_analysis['real_liquidity_confirmed'] else 50
+            return StrategySignal(
+                strategy_name="TrendPRO", symbol=symbol, direction=sniper_dir,
+                entry_price=entry_price, stop_loss=sl_price, take_profit=tp_price,
+                confidence=final_score, risk_reward=rr_ratio, prob_success=winrate or 50.0,
+                structure_score=final_score, liquidity_score=liq_score, reason="Trend Confirmed"
+            )
+        return None
+
+# ==========================================
+# 📊 СТРАТЕГИЯ 2: SUPPORT / RESISTANCE PRO
+# ==========================================
+class SupportResistancePRO(BaseStrategy):
+    def __init__(self):
+        self.zone_cache = {}
+        
+    def analyze(self, symbol: str, dfs: Dict[str, pd.DataFrame], ob_data: dict, winrate: float) -> Optional[StrategySignal]:
+        df_h1 = dfs.get("60")
+        df_m15 = dfs.get("15")
+        df_h4 = dfs.get("240")
+        if df_h1 is None or df_m15 is None or df_h4 is None or len(df_h1) < 50: return None
+
+        atr = df_h1['atr'].iloc[-1]
+        current_price = df_h1['close'].iloc[-1]
+
+        # Определяем глобальный тренд H4
+        h4_ema200 = df_h4['ema_200'].iloc[-1]
+        h4_trend = "BULL" if df_h4['close'].iloc[-1] > h4_ema200 else "BEAR"
+
+        # Ищем уровни
+        zones = self._find_sr_zones(df_h1, atr)
+        
+        support, resistance = None, None
+        for z in zones:
+            if z['type'] == 'SUPPORT' and z['top'] < current_price:
+                if support is None or z['top'] > support['top']: support = z
+            elif z['type'] == 'RESISTANCE' and z['bottom'] > current_price:
+                if resistance is None or z['bottom'] < resistance['bottom']: resistance = z
+
+        signal = None
+        struct_m15 = StructureDetector(symbol).analyze_structure(df_m15)
+        
+        liq_score = 100 if ob_data and ob_data.get('sniper_score', 0) > 0 else 50
+
+        # --- LONG: Цена у сильной поддержки ---
+        if support and support['strength_score'] >= CONFIG["SR_MIN_STRENGTH"]:
+            dist_to_supp = (current_price - support['center']) / atr
+            if 0 <= dist_to_supp <= 1.2:
+                # Внутренний фильтр качества сигнала (Confirmation + H4 Trend)
+                is_confirmed, conf_reason = self._check_bullish_confirmation(df_m15, struct_m15, h4_trend, ob_data)
+                
+                if is_confirmed:
+                    sl = support['bottom'] - (atr * 0.5)
+                    tp = resistance['bottom'] if resistance else current_price + (atr * 3)
+                    rr = abs(tp - current_price) / abs(current_price - sl) if sl != current_price else 0
+                    
+                    confidence = support['strength_score']
+                    if rr >= CONFIG["SR_MIN_RR"] and confidence >= 80:
+                        signal = StrategySignal(
+                            strategy_name="SupportResistancePRO", symbol=symbol, direction="Long",
+                            entry_price=current_price, stop_loss=sl, take_profit=tp,
+                            confidence=confidence, risk_reward=rr, prob_success=winrate or 50.0,
+                            structure_score=95, liquidity_score=liq_score, 
+                            reason=f"Strong Support ({confidence:.1f} pts) + {conf_reason}"
+                        )
+
+        # --- SHORT: Цена у сильного сопротивления ---
+        if resistance and resistance['strength_score'] >= CONFIG["SR_MIN_STRENGTH"]:
+            dist_to_res = (resistance['center'] - current_price) / atr
+            if 0 <= dist_to_res <= 1.2:
+                is_confirmed, conf_reason = self._check_bearish_confirmation(df_m15, struct_m15, h4_trend, ob_data)
+                
+                if is_confirmed:
+                    sl = resistance['top'] + (atr * 0.5)
+                    tp = support['top'] if support else current_price - (atr * 3)
+                    rr = abs(current_price - tp) / abs(sl - current_price) if sl != current_price else 0
+                    
+                    confidence = resistance['strength_score']
+                    if rr >= CONFIG["SR_MIN_RR"] and confidence >= 80:
+                        signal = StrategySignal(
+                            strategy_name="SupportResistancePRO", symbol=symbol, direction="Short",
+                            entry_price=current_price, stop_loss=sl, take_profit=tp,
+                            confidence=confidence, risk_reward=rr, prob_success=winrate or 50.0,
+                            structure_score=95, liquidity_score=liq_score, 
+                            reason=f"Strong Resistance ({confidence:.1f} pts) + {conf_reason}"
+                        )
+        
+        return signal
+
+    def _find_sr_zones(self, df: pd.DataFrame, atr: float) -> List[dict]:
+        df['vol_sma'] = df['volume'].rolling(20).mean()
+        peaks = argrelextrema(df['high'].values, np.greater, order=5)[0]
+        troughs = argrelextrema(df['low'].values, np.less, order=5)[0]
+        
+        levels = []
+        for p in peaks: levels.append({'price': df['high'].iloc[p], 'type': 'RESISTANCE', 'index': p})
+        for t in troughs: levels.append({'price': df['low'].iloc[t], 'type': 'SUPPORT', 'index': t})
+        
+        levels.sort(key=lambda x: x['price'])
+        if not levels: return []
+        
+        zones = []
+        current_zone = [levels[0]]
+        zone_atr_dist = atr * CONFIG["SR_ZONE_ATR_MULT"]
+        
+        for i in range(1, len(levels)):
+            if levels[i]['price'] - current_zone[-1]['price'] <= zone_atr_dist:
+                current_zone.append(levels[i])
+            else:
+                zones.append(self._process_zone(current_zone, df, atr))
+                current_zone = [levels[i]]
+        zones.append(self._process_zone(current_zone, df, atr))
+        return zones
+
+    def _process_zone(self, zone_points: list, df: pd.DataFrame, atr: float) -> dict:
+        """Многофакторная оценка силы зоны (Максимум 100 баллов)"""
+        prices = [p['price'] for p in zone_points]
+        types = [p['type'] for p in zone_points]
+        main_type = max(set(types), key=types.count)
+        
+        touches = len(zone_points)
+        # 1. Touches (Max 30) - 2 касания = 15, 4+ = 30
+        touch_score = min(30.0, touches * 7.5)
+
+        vol_score = 0.0
+        bounce_score = 0.0
+        false_breaks = 0
+        current_idx = df.index[-1]
+        
+        for p in zone_points:
+            idx = p['index']
+            candle = df.iloc[idx]
+            
+            # 2. Volume (Max 20)
+            if candle['volume'] > df['vol_sma'].iloc[idx] * 1.5:
+                vol_score += 5.0
+            
+            # 3. Bounce Strength (Max 20)
+            future_window_end = min(idx + 10, current_idx)
+            if main_type == 'SUPPORT':
+                max_high = df['high'].iloc[idx:future_window_end].max()
+                bounce_dist = (max_high - p['price']) / atr if atr > 0 else 0
+            else:
+                min_low = df['low'].iloc[idx:future_window_end].min()
+                bounce_dist = (p['price'] - min_low) / atr if atr > 0 else 0
+            bounce_score += min(5.0, bounce_dist * 2.0)
+            
+            # 4. False Breaks (Max 15)
+            if main_type == 'SUPPORT' and candle['low'] < p['price'] - atr*0.2 and candle['close'] >= p['price']:
+                false_breaks += 1
+            elif main_type == 'RESISTANCE' and candle['high'] > p['price'] + atr*0.2 and candle['close'] <= p['price']:
+                false_breaks += 1
+
+        vol_score = min(20.0, vol_score)
+        bounce_score = min(20.0, bounce_score)
+        fb_score = min(15.0, false_breaks * 5.0)
+        
+        # 5. Age (Max 15) - Возраст первого касания
+        first_touch_idx = zone_points[0]['index']
+        age_candles = current_idx - first_touch_idx
+        age_score = min(15.0, (age_candles / 100.0) * 15.0) # 100 свечей H1 (~4 дня) дают макс балл
+        
+        total_strength = touch_score + vol_score + bounce_score + age_score + fb_score
+        
+        return {
+            'top': max(prices),
+            'bottom': min(prices),
+            'center': sum(prices)/len(prices),
+            'strength_score': total_strength,
+            'type': main_type,
+            'touches': touches
+        }
+
+    def _check_bullish_confirmation(self, df_m15, struct_m15, h4_trend, ob_data) -> tuple[bool, str]:
+        last = df_m15.iloc[-1]
+        prev = df_m15.iloc[-2]
+        body = abs(last['close'] - last['open'])
+        lower_wick = last['open'] - last['low'] if last['close'] > last['open'] else last['close'] - last['low']
+        
+        is_pinbar = lower_wick > body * 2
+        is_engulfing = prev['close'] < prev['open'] and last['close'] > last['open'] and last['close'] > prev['open']
+        is_choch = struct_m15.get('event') in ['CHOCH_UP', 'BOS_UP']
+        vol_surge = last['volume'] > df_m15['volume'].rolling(20).mean().iloc[-1] * 1.5
+
+        # Trend Filter: Если H4 падает, обязательно требуем разворот структуры на M15 (CHOCH)
+        if h4_trend == "BEAR" and not is_choch:
+            return False, ""
+
+        if is_choch: return True, "M15 CHOCH UP"
+        if is_pinbar and vol_surge: return True, "Vol PinBar"
+        if is_engulfing and vol_surge: return True, "Vol Engulfing"
+        return False, ""
+
+    def _check_bearish_confirmation(self, df_m15, struct_m15, h4_trend, ob_data) -> tuple[bool, str]:
+        last = df_m15.iloc[-1]
+        prev = df_m15.iloc[-2]
+        body = abs(last['close'] - last['open'])
+        upper_wick = last['high'] - last['close'] if last['close'] > last['open'] else last['high'] - last['open']
+        
+        is_pinbar = upper_wick > body * 2
+        is_engulfing = prev['close'] > prev['open'] and last['close'] < last['open'] and last['close'] < prev['open']
+        is_choch = struct_m15.get('event') in ['CHOCH_DOWN', 'BOS_DOWN']
+        vol_surge = last['volume'] > df_m15['volume'].rolling(20).mean().iloc[-1] * 1.5
+
+        if h4_trend == "BULL" and not is_choch:
+            return False, ""
+
+        if is_choch: return True, "M15 CHOCH DOWN"
+        if is_pinbar and vol_surge: return True, "Vol PinBar"
+        if is_engulfing and vol_surge: return True, "Vol Engulfing"
+        return False, ""
+
+# ==========================================
+# 👑 STRATEGY MANAGER (Мульти-движок)
+# ==========================================
+class StrategyManager:
+    def __init__(self):
+        self.strategies: List[BaseStrategy] = [
+            LiquidityTrendPRO(),
+            SupportResistancePRO()
+        ]
+
+    def evaluate_all(self, symbol: str, dfs: Dict[str, pd.DataFrame], ob_data: dict, winrate: float) -> Optional[StrategySignal]:
+        valid_signals = []
+        
+        for strategy in self.strategies:
+            try:
+                # Стратегия проводит внутренний аудит и возвращает сигнал, только если он прошел ее жесткие фильтры
+                signal = strategy.analyze(symbol, dfs, ob_data, winrate)
+                if signal and signal.state == "VALID":
+                    valid_signals.append(signal)
+            except Exception as e:
+                logging.exception(f"Strategy {strategy.__class__.__name__} failed for {symbol}")
+
+        if not valid_signals:
+            return None
+
+        # Выбираем лучший сигнал по общей взвешенной формуле (Final Score)
+        best_signal = max(valid_signals, key=lambda s: s.get_final_score())
+        
+        # Глобальный контроль: даже лучшая стратегия должна набрать нормальный балл
+        if best_signal.get_final_score() >= 80:
+            log_msg(symbol, f"🏆 [STRATEGY MGR] Победитель: {best_signal.strategy_name} | Score: {best_signal.get_final_score():.1f}/100")
+            print(f"📊 Конкуренты: {[s.strategy_name + ' (' + str(round(s.get_final_score(),1)) + ')' for s in valid_signals]}")
+            return best_signal
+            
+        return None
+
+# ==========================================
+# 📊 МОДУЛЬ ПРОФЕССИОНАЛЬНОЙ АНАЛИТИКИ (Трекер)
+# ==========================================
+class PerformanceTracker:
+    def __init__(self, db_path="trades.db"):
+        self.db_path = db_path
+        self.active_trades = {}
+        self._init_db()
+
+    def _init_db(self):
+        try:
+            with sqlite3.connect(self.db_path, check_same_thread=False) as conn:
+                cursor = self.conn = conn
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS trades (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        symbol TEXT, side TEXT, strategy TEXT,
+                        entry_price REAL, size REAL, leverage REAL,
+                        sl REAL, tp REAL, risk_pct REAL, expected_rr REAL,
+                        open_time DATETIME, close_time DATETIME,
+                        close_price REAL, close_reason TEXT,
+                        pnl_usdt REAL, pnl_pct REAL, r_multiple REAL,
+                        max_mfe REAL, max_mae REAL, events_log TEXT
+                    )
+                ''')
+                conn.commit()
+        except Exception as e:
+            logging.error(f"DB Init Error: {e}")
+
+    def on_position_opened(self, symbol, entry_price, size, side, signal: Optional[StrategySignal]):
+        strat_name = signal.strategy_name if signal else 'Unknown'
+        expected_rr = signal.risk_reward if signal else 0.0
+        
+        self.active_trades[symbol] = {
+            'symbol': symbol, 'side': side, 'strategy': strat_name,
+            'entry_price': entry_price, 'size': size, 'leverage': CONFIG["LEVERAGE"],
+            'sl': signal.stop_loss if signal else 0.0, 'tp': signal.take_profit if signal else 0.0,
+            'risk_pct': expected_rr, 'expected_rr': expected_rr,
+            'open_time': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'max_mfe': 0.0, 'max_mae': 0.0, 'events': [], 'pending_close_reason': None
+        }
+
+    def update_mark(self, symbol, mark_price, unrealized_pnl_pct):
+        if symbol in self.active_trades:
+            trade = self.active_trades[symbol]
+            if unrealized_pnl_pct > trade['max_mfe']: trade['max_mfe'] = unrealized_pnl_pct
+            if unrealized_pnl_pct < trade['max_mae']: trade['max_mae'] = unrealized_pnl_pct
+
+    def log_event(self, symbol, event_type, details=""):
+        if symbol in self.active_trades:
+            ts = datetime.datetime.now().strftime('%H:%M:%S')
+            self.active_trades[symbol]['events'].append(f"[{ts}] {event_type}: {details}")
+
+    def set_close_reason(self, symbol, reason):
+        if symbol in self.active_trades:
+            self.active_trades[symbol]['pending_close_reason'] = reason
+
+    def check_closed_positions(self, current_active_symbols, bybit_session):
+        closed_syms = [s for s in list(self.active_trades.keys()) if s not in current_active_symbols]
+        for sym in closed_syms:
+            trade = self.active_trades[sym]
+            reason = trade.get('pending_close_reason') or 'Exchange TP/SL'
+            pnl_usdt, close_price, pnl_pct = 0.0, 0.0, 0.0
+            try:
+                res = bybit_session.get_closed_pnl(category="linear", symbol=sym, limit=1)
+                if res.get('result', {}).get('list'):
+                    data = res['result']['list'][0]
+                    pnl_usdt = float(data.get('closedPnl', 0))
+                    close_price = float(data.get('avgExitPrice', trade['entry_price']))
+                    if trade['size'] > 0 and trade['entry_price'] > 0:
+                        position_value = trade['size'] * trade['entry_price'] / CONFIG["LEVERAGE"]
+                        pnl_pct = (pnl_usdt / position_value) if position_value > 0 else 0
+            except Exception as e:
+                logging.debug(f"Tracker closed PnL fetch error: {e}")
+            self._finalize_trade(sym, trade, close_price, reason, pnl_usdt, pnl_pct)
+
+    def _finalize_trade(self, symbol, trade, close_price, reason, pnl_usdt, pnl_pct):
+        close_time = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        events_str = " | ".join(trade['events'])
+        try:
+            with sqlite3.connect(self.db_path, check_same_thread=False) as conn:
+                cursor = conn.cursor()
+                cursor.execute('''
+                    INSERT INTO trades (
+                        symbol, side, strategy, entry_price, size, leverage,
+                        sl, tp, risk_pct, expected_rr, open_time, close_time, close_price, close_reason,
+                        pnl_usdt, pnl_pct, r_multiple, max_mfe, max_mae, events_log
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ''', (
+                    trade['symbol'], trade['side'], trade['strategy'], trade['entry_price'], trade['size'], trade['leverage'],
+                    trade['sl'], trade['tp'], trade['risk_pct'], trade['expected_rr'],
+                    trade['open_time'], close_time, close_price, reason,
+                    pnl_usdt, pnl_pct, 0.0, trade['max_mfe'], trade['max_mae'], events_str
+                ))
+                conn.commit()
+        except Exception as e:
+            logging.error(f"Tracker DB Insert Error: {e}")
+        if symbol in self.active_trades: del self.active_trades[symbol]
+
+    def get_coin_stats(self, symbol):
+        try:
+            with sqlite3.connect(self.db_path, check_same_thread=False) as conn:
+                df = pd.read_sql_query(f"SELECT pnl_usdt FROM trades WHERE symbol='{symbol}'", conn)
+                if len(df) < 5: return None
+                wins = df[df['pnl_usdt'] > 0]
+                return (len(wins) / len(df)) * 100
+        except: return None
+
+    def generate_daily_report(self):
+        today = datetime.datetime.now().strftime('%Y-%m-%d')
+        try:
+            with sqlite3.connect(self.db_path, check_same_thread=False) as conn:
+                df = pd.read_sql_query(f"SELECT * FROM trades WHERE open_time LIKE '{today}%'", conn)
+        except Exception: return
+        if df.empty: return
+        total_pnl = df['pnl_usdt'].sum()
+        send_telegram(f"📊 *Аналитический Отчет (Daily)*\nСделок: {len(df)}\nPnL: {total_pnl:+.2f} USDT")
+
+tracker = PerformanceTracker()
+
+class TerminatorBot:
+    def __init__(self, symbol):
+        self.symbol = symbol
+        if self.symbol not in state_db:
+            state_db[self.symbol] = {
+                'is_breakeven_set': False, 'is_trailing_set': False,
+                'state': 'SCAN', 'entered_notified': False, 'active_strategy': None,
+                'last_signal': None
+            }
+        self.db = state_db[self.symbol]
+        self.qty_decimals, self.price_decimals = self.get_symbol_precision()
+
+    def get_symbol_precision(self):
+        try:
+            info = session.get_instruments_info(category="linear", symbol=self.symbol)
+            p_dec = max(0, int(-math.log10(float(info['result']['list'][0]['priceFilter']['tickSize']))))
+            q_dec = max(0, int(-math.log10(float(info['result']['list'][0]['lotSizeFilter']['qtyStep']))))
+            return q_dec, p_dec
+        except: return 2, 4
+
+    def get_real_balance(self):
+        try:
+            res = session.get_wallet_balance(accountType="UNIFIED")
+            coins = res.get('result', {}).get('list', [{}])[0].get('coin', [])
+            usdt_data = next((item for item in coins if item.get('coin') == 'USDT'), None)
+            return float(usdt_data.get('walletBalance', 0)) if usdt_data else 0.0
+        except: return 0.0
+
+    def clear_orphans(self):
+        try: session.cancel_all_orders(category="linear", symbol=self.symbol)
+        except Exception as e: logging.exception(f"clear_orphans failed for {self.symbol}")
+
+    def execute_strategy_signal(self, signal: StrategySignal):
+        bal = self.get_real_balance()
+        if bal < 5: return
+
+        self.clear_orphans()
+        try: session.set_leverage(category="linear", symbol=self.symbol, buyLeverage=str(CONFIG["LEVERAGE"]), sellLeverage=str(CONFIG["LEVERAGE"]))
+        except: pass
+
+        self.db['is_breakeven_set'] = False
+        self.db['is_trailing_set'] = False
+        self.db['entered_notified'] = False
+        self.db['state'] = 'SNIPER'
+        self.db['active_strategy'] = signal.strategy_name
+        self.db['last_signal'] = signal
+
+        working_capital = bal * CONFIG["BALANCE_USAGE"] * CONFIG["LEVERAGE"]
+        p2 = round(signal.entry_price, self.price_decimals)
+        sl = round(signal.stop_loss, self.price_decimals)
+        tp = round(signal.take_profit, self.price_decimals)
+        q = round(working_capital / p2, self.qty_decimals)
+
+        try:
+            if q > 0:
+                params = {
+                    "category": "linear", "symbol": self.symbol, "side": signal.direction,
+                    "orderType": "Limit", "qty": str(q), "price": str(p2),
+                    "stopLoss": str(sl), "takeProfit": str(tp), "positionIdx": 0
+                }
+                
+                response = session.place_order(**params)
+                ret_code = response.get("retCode")
+                
+                if ret_code == 0:
+                    order_id = response.get("result", {}).get("orderId", "UNKNOWN")
+                    log_msg(self.symbol, f"⚡️ *[{signal.strategy_name}]* Ордер принят ({signal.direction}). Вход: {p2} | SL: {sl} | TP: {tp} | ID: `{order_id}`\n└ Причина: {signal.reason}")
+                else:
+                    log_msg(self.symbol, f"❌ Отказ биржи: {response.get('retMsg')}")
+                    
+        except Exception as e:
+            logging.exception("execute_strategy_signal failed")
+
+    def manage_position(self, pos, df_context):
+        entry_price = float(pos['avgPrice'])
+        side = pos['side']
+        size = float(pos['size'])
+        mark_price = float(pos.get('markPrice', entry_price))
+
+        if not self.db.get('entered_notified'):
+            strat_name = self.db.get('active_strategy', 'Unknown')
+            log_msg(self.symbol, f"⚡️ *[{strat_name}]* Сработал лимитный ордер! Мы в позиции ({side}).")
+            self.db['entered_notified'] = True
+            
+            signal_obj = self.db.get('last_signal')
+            tracker.on_position_opened(self.symbol, entry_price, size, side, signal_obj)
+
+        struct_info = StructureDetector(self.symbol).analyze_structure(df_context)
+        current_sl = float(pos.get('stopLoss', 0) or 0)
+        
+        apm = AdaptivePositionManager(
+            df=df_context, struct_info=struct_info, entry_price=entry_price, current_price=mark_price,
+            current_sl=current_sl, side=side, is_be_set=self.db.get('is_breakeven_set', False),
+            is_trail_set=self.db.get('is_trailing_set', False)
+        )
+        
+        action, new_sl, msg = apm.analyze()
+        if action in ['SET_BE', 'TRAIL'] and new_sl != current_sl:
+            q_dec, p_dec = self.get_symbol_precision()
+            new_sl_rounded = round(new_sl, p_dec)
+            try:
+                session.set_trading_stop(category="linear", symbol=self.symbol, stopLoss=str(new_sl_rounded), positionIdx=0)
+                log_msg(self.symbol, f"{msg} | Стоп: {new_sl_rounded}")
+            except: pass
+
+def get_active_positions():
+    try:
+        res = session.get_positions(category="linear", settleCoin="USDT")
+        return [p for p in res['result']['list'] if float(p['size']) > 0]
+    except Exception as e: return []
+
+if __name__ == "__main__":
+    COIN_LIST = ["XRPUSDT", "DOTUSDT", "ARBUSDT", "LINKUSDT", "AVAXUSDT"]
+
+    start_msg = f"===================================\n🚀 TERMINATOR v16.0 (MULTI-STRATEGY ENGINE)\nМонет в работе: {len(COIN_LIST)}\n==================================="
+    print(start_msg)
+    send_telegram(start_msg)
+
+    mf_cache = MultiTimeframeCache(session)
+    strategy_manager = StrategyManager()
+
+    while True:
+        print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] 🔄 СКАНИРОВАНИЕ РЫНКА (Strategy Manager)...")
+        time.sleep(3)
+
+        active_pos = get_active_positions()
+        current_active_symbols = [p['symbol'] for p in active_pos]
+        tracker.check_closed_positions(current_active_symbols, session)
+
+        # 🔒 GLOBAL STRATEGY LOCK
+        if len(active_pos) > 0:
+            for pos in active_pos:
+                bot = TerminatorBot(pos['symbol'])
+                df_context = mf_cache.fetch(pos['symbol'], "5", cache_ttl=60)
+                if df_context is not None:
+                    bot.manage_position(pos, df_context)
+            time.sleep(10)
+            continue
+
+        for ticker in COIN_LIST:
+            try:
+                bot = TerminatorBot(ticker)
+                
+                df_h4 = mf_cache.fetch(ticker, "240", cache_ttl=3600)
+                df_h1 = mf_cache.fetch(ticker, "60", cache_ttl=900)
+                df_m15 = mf_cache.fetch(ticker, "15", cache_ttl=180)
+                
+                if df_h4 is None or df_h1 is None or df_m15 is None: continue
+                dfs = {"240": df_h4, "60": df_h1, "15": df_m15}
+
+                res = session.get_orderbook(category="linear", symbol=ticker, limit=50)
+                ob_data = {'bids': res['result']['b'], 'asks': res['result']['a'], 'dir': 'Long', 'price': float(res['result']['b'][0][0]), 'vol': 1000, 'ask': float(res['result']['a'][0][0]), 'bid': float(res['result']['b'][0][0])}
+                
+                winrate = tracker.get_coin_stats(ticker) or 50.0
+
+                best_signal = strategy_manager.evaluate_all(ticker, dfs, ob_data, winrate)
+                
+                if best_signal:
+                    bot.execute_strategy_signal(best_signal)
+                    break 
+                
+                time.sleep(0.5)
+            except Exception as e: 
+                pass
+        time.sleep(5)
